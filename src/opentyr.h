@@ -1,6 +1,6 @@
-/* 
+/*
  * OpenTyrian: A modern cross-platform port of Tyrian
- * Copyright (C) 2007-2009  The OpenTyrian Development Team
+ * Copyright (C) The OpenTyrian Development Team
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -20,10 +20,19 @@
 #define OPENTYR_H
 
 #include "SDL_types.h"
-#include <math.h>
+
 #include <stdbool.h>
 
-#define COUNTOF(x) ((unsigned)(sizeof(x) / sizeof *(x)))  // use only on arrays!
+#ifdef PS2_PROFILE
+#include "SDL_timer.h"
+void ps2_profile_delay(Uint32 ms);
+#define SDL_Delay(ms) ps2_profile_delay(ms)
+#endif
+
+#ifndef COUNTOF
+#define COUNTOF(x) (sizeof(x) / sizeof *(x))  // use only on arrays!
+#endif
+
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -50,17 +59,9 @@ typedef bool   JE_boolean;
 typedef char   JE_char;
 typedef float  JE_real;
 
-#ifdef TYRIAN2000
-#define TYRIAN_VERSION "2000"
-#else
-#define TYRIAN_VERSION "2.1"
-#endif
+extern const char *opentyrian_str;
+extern const char *opentyrian_version;
 
-char *strnztcpy( char *to, const char *from, size_t count );
-
-extern const char *opentyrian_str, *opentyrian_version;
-
-void opentyrian_menu( void );
+void setupMenu(void);
 
 #endif /* OPENTYR_H */
-

@@ -1,39 +1,152 @@
-# OpenTyrian PS2 Port
+# OpenTyrian for PlayStation 2
 
-A work-in-progress port of [OpenTyrian](https://github.com/opentyrian/opentyrian) (the open-source port of the DOS shoot-em-up Tyrian 2000) to the PlayStation 2 using the [PS2DEV](https://github.com/ps2dev) homebrew toolchain.
+A port of [OpenTyrian](https://github.com/opentyrian/opentyrian) to the
+PlayStation 2, using the [PS2DEV](https://github.com/ps2dev/ps2dev) homebrew
+toolchain. OpenTyrian is the open-source port of *Tyrian*, the 1995 DOS
+vertical-scrolling shooter.
 
-![Tyrian Title Screen on PS2](screenshots/title_screen.jpg)
+The game logic is upstream's. Video output, controller input, sound conversion,
+storage and the music synthesizer have been rewritten or adapted for the
+console's hardware.
 
-## Current Status: Title Screen Reached — Input WIP
+| | |
+|---|---|
+| ![Title screen](doc/ps2/title.png) | ![Game menu](doc/ps2/menu.png) |
+| ![Gameplay in Tyrian](doc/ps2/level1.png) | ![Gameplay in Torm](doc/ps2/level2.png) |
 
-The game compiles, links, boots on real PS2 hardware, loads all game data from USB, and renders the full title screen with menu items. Controller input is the current focus — SDL's joystick layer detects the DualShock 2 but input mapping is still being debugged.
+*Screenshots taken in PCSX2.*
 
-### What Works
+**Contents:**
+[Status](#status) ·
+[Quick start](#quick-start) ·
+[Controls](#controls) ·
+[Video options](#video-options) ·
+[Saved games](#saved-games) ·
+[Building](#building) ·
+[How it works](#how-it-works) ·
+[Performance](#performance) ·
+[Troubleshooting](#troubleshooting) ·
+[Known limitations](#known-limitations) ·
+[License](#license-and-credits)
 
-- **Compiles and links** against PS2DEV toolchain (ee-gcc targeting MIPS R5900)
-- **Boots on real PS2 hardware** via uLaunchELF from USB
-- **IOP module loading** — SIO2MAN, PADMAN, USBD, BDM, FATFS, and USBMASS_BD are embedded in the ELF and loaded at startup
-- **USB filesystem access** — reads Tyrian data files from `mass0:/` using the BDM/FATFS driver stack
-- **SDL 1.2 video** — 320x200x16bpp via PS2 SDL port with gsKit backend, using nn_16 scaler
-- **Game data loading** — palette, sprites, shapes, music data, sound effects, level data, help text all load successfully
-- **Title screen rendering** — full title screen with Tyrian logo, menu items, and animations
-- **Audio initialization** — SDL audio subsystem initializes (sound playback untested)
-- **File-based debug logging** — writes diagnostic log to USB for debugging without serial/network
+## Status
 
-### What Doesn't Work Yet
+The game is playable from the title screen through the levels. Everything below
+was tested in the PCSX2 emulator. **This version has not been tested on a real
+PlayStation 2 yet**; reports are welcome.
 
-- **Controller input** — SDL detects 2 joysticks (DualShock 2) with correct axes/buttons/hats, and hat + button input has been confirmed readable via SDL joystick API, but the input→keyboard event pipeline isn't fully connected yet. A custom `ps2_pad_poll` system is in progress to read the pad via SDL joystick and inject SDL keyboard events
-- **Audio playback** — audio init succeeds but no sound output has been confirmed yet
-- **Save/load** — save directory is configured (`mass0:/OPENTYRI/SAVE/`) but no save files are written yet since gameplay hasn't been reached
-- **Palette fading** — `SDL_GetTicks()` doesn't work properly on PS2, so all fade effects are bypassed (instant palette changes instead of gradual fades)
-- **Timing** — `wait_delay` and `service_wait_delay` use simplified PS2 bypasses since the SDL timer subsystem doesn't behave correctly
+| Feature | State |
+|---|---|
+| Booting from a disc image (ISO) | Works in PCSX2 |
+| Booting as an ELF with a `data` folder next to it | Works in PCSX2 (`host:`); USB not tested |
+| Title screen, menus, weapon shop | Works |
+| Levels (full game and arcade mode), built-in demo | Works; short sessions tested, not a full playthrough |
+| D-pad, Cross, Circle, Start, Select | Works |
+| Analog stick, shoulder buttons, second controller | Implemented, not tested |
+| Interlaced, 240p and 480p output | Works on an NTSC console; PAL not tested |
+| Music and sound effects | Running, and the mixer is checked against upstream; not judged by ear |
+| Settings and saved games on memory card | Works |
+| Entering names with the controller | Works for saved games; high score entry not tested |
+| Network play | Not included |
+
+This replaces an earlier version of the port, based on OpenTyrian 2.1.20130907
+and SDL 1.2, that reached the title screen but had no working input. That code is
+still in this repository's history.
+
+## Quick start
+
+You need the Tyrian 2.1 data files. They are freeware, but are not part of this
+repository: [tyrian21.zip](https://camanis.net/tyrian/tyrian21.zip). The files of
+Tyrian 1.x and Tyrian 2000 do not work.
+
+### Disc image
+
+1. [Build](#building) `opentyrian.iso`.
+2. Open it in PCSX2, or use it with whatever your console boots discs or images
+   with.
+
+Use a formatted memory card in slot 1 if you want to save.
+
+### ELF
+
+Put the data files, with lowercase names, in a folder named `data` next to the
+program:
+
+```
+OPENTYRIAN/
+├── opentyrian.elf
+└── data/
+    ├── tyrian1.lvl
+    ├── tyrian.shp
+    ├── palette.dat
+    ├── music.mus
+    └── ... (all other files of tyrian21.zip)
+```
+
+Then start `opentyrian.elf`, for example with uLaunchELF from a FAT32 USB drive.
+In PCSX2, turn on the *Host Filesystem* option and open the ELF.
+Settings and saved games are written next to the ELF.
+
+## Controls
+
+| Button | In the game | In menus |
+|---|---|---|
+| D-pad / left stick | Move | Move |
+| Cross, Square | Fire | Select |
+| Circle, Triangle | Change rear weapon mode | Cancel |
+| L1, L2 | Left sidekick | |
+| R1, R2 | Right sidekick | |
+| Start | In-game menu | Select |
+| Select | Pause | Cancel |
+
+- Buttons can be reassigned under *Options > Joystick* in the game menu.
+- Both controller ports are always available, so controllers can be plugged in or
+  swapped at any time.
+- **Entering names:** Up and Down change the current letter, Right adds a letter,
+  Left erases one, Cross confirms.
+
+## Video options
+
+In *Setup > Graphics*:
+
+| Setting | Choices |
+|---|---|
+| Display | *Interlaced* (480i, or 576i on PAL consoles), *240p/288p*, *480p* |
+| Scaler | *Sharp* (nearest) or *Smooth* (bilinear) |
+| Scaling Mode | *Center* (1x), *Integer* (2x), *Fit 8:5*, *Fit 4:3* (whole picture) |
+
+240p suits CRT televisions. 480p needs a component cable and a display that
+accepts it.
+
+> **No picture after changing the mode?** Hold **Triangle** while the game starts
+> to go back to interlaced.
+
+## Saved games
+
+| Started from | Location |
+|---|---|
+| Disc | `mc0:/OPENTYRIAN` (memory card in slot 1) |
+| Anywhere else | The folder of `opentyrian.elf` |
+
+The files are `opentyrian.cfg`, `tyrian.cfg` and `tyrian.sav`, a few kilobytes
+together. They are written when you save a game or start a level, when you leave
+the setup menu, and after entering a high score, because consoles are switched
+off, not quit.
+
+The memory card must already be formatted. Without a usable card the game still
+runs, but doesn't save.
 
 ## Building
 
-### Prerequisites
+### Requirements
 
-- PS2DEV toolchain installed (`ps2dev/ps2dev` on GitHub)
-- Environment variables configured:
+- [PS2DEV](https://github.com/ps2dev/ps2dev), including ps2sdk, gsKit and the
+  ps2sdk ports (SDL2 and ps2_drivers). Tested with EE GCC 15.2 and SDL 2.32.10.
+- GNU make
+- Python 3, for the disc image (standard library only)
+- `curl` and `unzip`, for `get_data.sh`
+
+On Windows, use WSL. The environment has to be set up, for example:
 
 ```bash
 export PS2DEV=/usr/local/ps2dev
@@ -42,120 +155,154 @@ export GSKIT=$PS2DEV/gsKit
 export PATH=$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2DEV/dvp/bin:$PS2SDK/bin
 ```
 
-- SDL 1.2 PS2 port built and installed in `$PS2SDK/ports/` (from `ps2dev/ps2sdk-ports`)
-- gsKit built and installed (from `ps2dev/gsKit`)
-
-### Source
-
-This is based on OpenTyrian **v2.1.20130907** — the last release that uses SDL 1.2. The current `master` branch of OpenTyrian uses SDL2, which has a PS2 backend but would require different porting work.
-
-### Generating Embedded IOP Modules
-
-The PS2 port embeds IOP driver modules (IRX files) directly into the ELF binary so they can be loaded after the IOP reset without needing external files. These must be generated before building:
+### Commands
 
 ```bash
-bin2c $PS2SDK/iop/irx/usbd.irx src/usbd_irx.c usbd_irx
-bin2c $PS2SDK/iop/irx/bdm.irx src/bdm_irx.c bdm_irx
-bin2c $PS2SDK/iop/irx/bdmfs_fatfs.irx src/bdmfs_fatfs_irx.c bdmfs_fatfs_irx
-bin2c $PS2SDK/iop/irx/usbmass_bd.irx src/usbmass_bd_irx.c usbmass_bd_irx
-bin2c $PS2SDK/iop/irx/sio2man.irx src/sio2man_irx.c sio2man_irx
-bin2c $PS2SDK/iop/irx/padman.irx src/padman_irx.c padman_irx
+make -f Makefile.ps2 -j4      # opentyrian.elf
+bash get_data.sh              # download the game data into ./data
+make -f Makefile.ps2 iso      # opentyrian.iso
 ```
 
-### Compiling
+| Command | Result |
+|---|---|
+| `make -f Makefile.ps2` | `opentyrian.elf` |
+| `make -f Makefile.ps2 iso` | `opentyrian.iso`, with the data files in `./data` |
+| `make -f Makefile.ps2 iso DATA=/some/folder` | The same with data files from elsewhere |
+| `make -f Makefile.ps2 PROFILE=1` | A build that prints timings to the EE console |
+| `make -f Makefile.ps2 clean` | Removes the build output |
 
-```bash
-mkdir -p obj
-make -f Makefile.ps2
-```
+Run `clean` when switching between profiling and normal builds.
 
-This produces `opentyrian.elf`.
+`make_ps2_iso.py` writes the disc image by itself; mkisofs isn't needed. The
+DOS programs in the archive are left out of the image.
 
-## Running on PS2
+## How it works
 
-### USB Setup
-
-Format a USB drive as FAT32 and create the following structure:
-
-```
-USB Drive
-└── OPENTYRI/
-    ├── opentyrian.elf
-    ├── SAVE/              (empty directory for future saves)
-    └── DATA/
-        ├── tyrian1.lvl
-        ├── tyrian.shp
-        ├── palette.dat
-        ├── music.mus
-        ├── tyrian.snd
-        ├── voices.snd
-        ├── tyrian.hdt
-        ├── tyrian.pic
-        └── ... (all Tyrian 2.1 data files, lowercase)
-```
-
-Tyrian 2.1 data files are freeware and can be downloaded from: https://camanis.net/tyrian/tyrian21.zip
-
-### Booting
-
-1. Install FreeMCBoot (FMCB) on a PS2 memory card if you haven't already
-2. Copy uLaunchELF to the memory card
-3. Plug the USB drive into the PS2
-4. Boot uLaunchELF, navigate to `mass:/OPENTYRI/`
-5. Run `opentyrian.elf`
-
-### Debug Log
-
-The port writes a diagnostic log to `mass0:/OPENTYRI/log.txt` on the USB drive. This logs every file open attempt, initialization step, and various checkpoints. Pull the USB drive and check this file on a PC to debug issues.
-
-## Architecture & Porting Notes
-
-### PS2-Specific Files
+### Added files
 
 | File | Purpose |
-|------|---------|
-| `Makefile.ps2` | PS2 build system using ps2sdk's Makefile.pref/Makefile.eeglobal |
-| `src/ps2_init.c/h` | IOP reset, module loading, USB driver init, `ps2_log()` function |
-| `src/ps2_pad.c/h` | DualShock 2 controller reading via SDL joystick API, injects SDL keyboard events |
-| `src/*_irx.c` | Embedded IOP modules (generated by `bin2c`) |
+|---|---|
+| `Makefile.ps2` | PS2 build |
+| `make_ps2_iso.py` | Bootable ISO 9660 image builder |
+| `src/ps2/ps2_main.c` | Startup, I/O processor drivers, paths, fatal error screen, sound effect resampler, profiling |
+| `src/ps2/ps2_video.c` | Video output; replaces `video.c` and `video_scale*.c` |
+| `src/ps2/ps2_pad.c` | Controllers, through libpad |
+| `src/ps2/ps2.h` | Interface of the above |
 
-### Key Porting Changes
+Changes to the other source files are mostly small and inside `#ifdef PS2`. The
+exceptions are the music emulator (`opl.c`) and the mixer (`loudness.c`), which
+work differently on every platform but are meant to give the same output there.
 
-**IOP Module Loading (`ps2_init.c`):**
-After IOP reset, the port loads embedded IRX modules in this order: SIO2MAN → PADMAN → USBD → BDM → BDMFS_FATFS → USBMASS_BD. A 4-second delay follows to allow USB device enumeration.
+### Video
 
-**Video (`src/video.c`):**
-The scaler system is bypassed on PS2. Video is initialized at 320x200x16bpp using `SDL_SetVideoMode`, and the `nn_16` nearest-neighbor scaler converts the game's 8bpp paletted surfaces to 16bpp for display.
+The game draws 320x200 frames with 8 bits per pixel. The Graphics Synthesizer
+(GS) can draw paletted textures, so the frame is not converted on the CPU:
 
-**File Paths (`src/file.c`, `src/config.c`):**
-`data_dir()` is hardcoded to return `mass0:/OPENTYRI/DATA` on PS2. User directory (saves/config) points to `mass0:/OPENTYRI/SAVE`.
+1. The 64,000 bytes of the frame and its 256-color palette go to the GS in a
+   single DMA chain.
+2. The GS looks up the colors and scales the picture while drawing one textured
+   rectangle.
+3. The result goes to one of three frame buffers, and the vertical blank
+   interrupt puts it on screen. That avoids tearing without making the game wait.
 
-**Timing (`src/nortsong.c`, `src/palette.c`):**
-`SDL_GetTicks()` doesn't work reliably on PS2, causing infinite loops in fade and delay functions. All fade functions (`fade_palette`, `fade_solid`) skip the gradual fade and apply the final palette immediately. `wait_delay` and `service_wait_delay` use minimal `SDL_Delay(1)` bypasses.
+gsKit is only used to program the display mode.
 
-**Missing Headers:**
-Several source files needed explicit `#include <string.h>`, `#include <stdlib.h>`, `#include <ctype.h>`, and `#include <unistd.h>` added — the PS2 newlib is stricter about implicit declarations than desktop GCC.
+### Music
 
-**Multiple Definition Errors (`opl.h`):**
-The OPL (AdLib emulation) header defines global variables directly in the header. Compiled with `-fcommon` to allow this without linker errors on newer GCC versions.
+Tyrian's music is made for the AdLib's OPL2 chip, which OpenTyrian emulates in
+double precision floating point. The PS2's main processor, the Emotion Engine
+(EE), has no double precision hardware, and software emulation of it is far too
+slow for real time. Here:
 
-## What's Next
+- Exponentials come from tables instead of `pow()`.
+- Sound is generated in blocks, one operator at a time.
+- On the PS2, envelopes are single precision with error compensation, and phase
+  is fixed point, so that notes don't drift.
 
-1. **Fix controller input** — complete the SDL joystick → keyboard event pipeline so the DualShock 2 can navigate menus and play the game
-2. **Test audio output** — verify sound effects and music play through the PS2's SPU2 via SDL audio
-3. **Fix timing** — investigate why `SDL_GetTicks()` returns incorrect values and implement a proper PS2 timer
-4. **Gameplay testing** — once input works, test actual gameplay (shooting, movement, level progression)
-5. **Performance optimization** — profile and optimize if needed (though a 2D DOS game from 1995 should run fine on PS2)
-6. **Clean up debug logging** — remove verbose logging once stable
-7. **CD/DVD boot** — create a bootable disc image with SYSTEM.CNF
+With double precision, as on other platforms, the output was identical to
+upstream's in every sample of the comparison (12 random register sequences of
+882,000 samples each). In single precision there are small differences.
 
-## Credits
+### Sound effects
 
-- **OpenTyrian** — The OpenTyrian Development Team (GPL v2)
-- **Original Tyrian** — Jason Emery / Epic MegaGames (released as freeware)
-- **PS2DEV** — The ps2dev community for the homebrew SDK
-- **PS2 SDL Port** — Contributors to the SDL 1.2 PS2 port in ps2sdk-ports
+Effects are resampled from 11 kHz once, while loading, with an 8-tap windowed
+sinc filter in fixed point. Mixing works in blocks, one channel at a time; its
+output was compared with upstream's over 400 random cases and was identical.
 
-## License
+### Storage
 
-This port inherits OpenTyrian's license: **GNU General Public License v2**.
+- Only the drivers for the boot device and the memory card are loaded, since
+  looking for other devices takes seconds.
+- Every read is a request to the I/O processor, so files have 32 KiB buffers.
+  Short forward seeks read through the buffer instead of discarding it.
+
+### Drawing
+
+The EE has 64-bit registers but 32-bit pointers, so upstream's check for a 64-bit
+machine fails. The port enables the 8-pixels-at-a-time code paths regardless.
+
+## Performance
+
+Measured in PCSX2, which doesn't model the console's caches and memory timing
+fully. Expect a real console to be somewhat slower.
+
+| | |
+|---|---|
+| Frame rate in levels | 34.8 fps, the game's normal rate |
+| Game logic and drawing | About 1 to 2 ms of the 28.7 ms per frame |
+| Sending a frame to the GS | About 0.05 ms |
+| Music and mixing at 44.1 kHz | About 28% of the EE |
+| OPL2 emulation, nine voices | 1,820 cycles per sample, from 35,387 with upstream's code |
+
+A `PROFILE=1` build prints a line like this every 70 frames:
+
+```
+PROFILE fps=34.7 game_us avg=1512 max=1680 audio=27.8% samples=89088
+```
+
+`game_us` is the time spent per frame without audio and waiting, in microseconds.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| "The Tyrian data files were not found" | The screen shows the folder that was searched. Check that `tyrian1.lvl` is in it and that the names are lowercase. |
+| "Tyrian v1.0/v1.1" or "Tyrian 2000 data files were found" | Use the files of Tyrian 2.1. |
+| "Failed to open file ..." | That data file is missing. Copy all files of the archive. |
+| Black screen after changing the display mode | Hold Triangle while the game starts. |
+| Games aren't saved | Format the memory card in slot 1 with the console's browser. |
+| "Activate Christmas?" at startup | Not an error: the game offers its Christmas mode in December, going by the console's clock. |
+
+## Known limitations
+
+- Not tested on a real console; see [Status](#status).
+- No network play.
+- The save folder has no icon, so the console's browser may list it as corrupted
+  data. The game reads it regardless.
+- Discs always save to slot 1.
+- Loading sounds takes about a second at startup.
+
+## Desktop versions
+
+The rest of the source tree is upstream's, from commit
+[`26e40a2`](https://github.com/opentyrian/opentyrian/commit/26e40a2012903812f16aae5dd6af2be50b96b5cb). For Windows, macOS and
+Linux, use the [official releases](https://github.com/opentyrian/opentyrian/releases).
+Upstream's documentation is in [README-OpenTyrian.md](README-OpenTyrian.md).
+Upstream's GitHub Actions workflows are not included.
+
+## License and credits
+
+- **OpenTyrian** is made by the OpenTyrian Development Team, and is licensed under
+  the GNU General Public License, version 2 or later. The PS2 code is under the
+  same license; see [COPYING](COPYING).
+- **The OPL2 emulator** (`src/opl.c`, `src/opl.h`) is by the DOSBox Team, based on
+  ADLIBEMU by Ken Silverman, and is licensed under the GNU Lesser General Public
+  License, version 2.1 or later.
+- **Tyrian** was created by Eclipse Software and published by Epic MegaGames. The
+  data files are freeware with their own
+  [license](doc/tyrian-freeware-license.txt), and are not covered by the GPL.
+- **PS2DEV**, ps2sdk, gsKit and the PS2 port of SDL2 are made by the PS2 homebrew
+  community.
+
+This is an unofficial fan project, not affiliated with Sony or the makers of
+Tyrian.

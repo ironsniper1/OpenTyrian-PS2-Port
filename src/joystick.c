@@ -1,10 +1,6 @@
-#include "ps2_init.h"
-#include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
 /* 
  * OpenTyrian: A modern cross-platform port of Tyrian
- * Copyright (C) 2007-2009  The OpenTyrian Development Team
+ * Copyright (C) The OpenTyrian Development Team
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -20,24 +16,46 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
-#include "cJSON.h"
-#include "config.h"
-#include "file.h"
 #include "joystick.h"
+
+#include "config.h"
+#include "config_file.h"
 #include "keyboard.h"
+#include "logging.h"
+#include "network.h"
 #include "nortsong.h"
 #include "opentyr.h"
-#include "params.h"
-#include "varz.h"
-#include "video.h"
 
 #include <assert.h>
+#include <ctype.h>
+#include <math.h>
+#include <string.h>
 
-int joystick_axis_threshold( int j, int value );
-int check_assigned( SDL_Joystick *joystick_handle, const Joystick_assignment assignment[2] );
+#ifdef PS2
+#include "ps2/ps2.h"
 
-const char *assignment_to_code( const Joystick_assignment *assignment );
-void code_to_assignment( Joystick_assignment *assignment, const char *buffer );
+// SDL's driver needs controllers to be connected at startup.
+#undef SDL_INIT_JOYSTICK
+#define SDL_INIT_JOYSTICK SDL_INIT_EVENTS  // for push_key()
+#define SDL_JoystickEventState(state) ((void)0)
+#define SDL_JoystickUpdate() ps2_pad_update()
+#define SDL_NumJoysticks() PS2_PAD_PORTS
+#define SDL_JoystickOpen(j) ((SDL_Joystick *)ps2_pad_open(j))
+#define SDL_JoystickClose(handle) ((void)(handle))
+#define SDL_JoystickName(handle) ps2_pad_name((Ps2Pad *)(handle))
+#define SDL_JoystickNumAxes(handle) ((void)(handle), PS2_PAD_AXES)
+#define SDL_JoystickNumButtons(handle) ((void)(handle), PS2_PAD_BUTTONS)
+#define SDL_JoystickNumHats(handle) ((void)(handle), PS2_PAD_HATS)
+#define SDL_JoystickGetAxis(handle, i) ps2_pad_axis((Ps2Pad *)(handle), i)
+#define SDL_JoystickGetButton(handle, i) ps2_pad_button((Ps2Pad *)(handle), i)
+#define SDL_JoystickGetHat(handle, i) ps2_pad_hat((Ps2Pad *)(handle), i)
+#endif
+
+int joystick_axis_threshold(int j, int value);
+int check_assigned(SDL_Joystick *joystick_handle, const Joystick_assignment assignment[2]);
+
+const char *assignment_to_code(const Joystick_assignment *assignment);
+void code_to_assignment(Joystick_assignment *assignment, const char *buffer);
 
 int joystick_repeat_delay = 300; // milliseconds, repeat delay for buttons
 bool joydown = false;            // any joystick buttons down, updated by poll_joysticks()
@@ -46,11 +64,10 @@ bool ignore_joystick = false;
 int joysticks = 0;
 Joystick *joystick = NULL;
 
-static const char joystick_cfg_version = 1;
 static const int joystick_analog_max = 32767;
 
 // eliminates axis movement below the threshold
-int joystick_axis_threshold( int j, int value )
+int joystick_axis_threshold(int j, int value)
 {
 	assert(j < joysticks);
 	
@@ -58,11 +75,7 @@ int joystick_axis_threshold( int j, int value )
 	if (negative)
 		value = -value;
 	
-	#ifdef TARGET_PS2
-	if (value <= 20000)
-#else
 	if (value <= joystick[j].threshold * 1000)
-#endif
 		return 0;
 	
 	value -= joystick[j].threshold * 1000;
@@ -71,7 +84,7 @@ int joystick_axis_threshold( int j, int value )
 }
 
 // converts joystick axis to sane Tyrian-usable value (based on sensitivity)
-int joystick_axis_reduce( int j, int value )
+int joystick_axis_reduce(int j, int value)
 {
 	assert(j < joysticks);
 	
@@ -85,7 +98,7 @@ int joystick_axis_reduce( int j, int value )
 
 // converts analog joystick axes to an angle
 // returns false if axes are centered (there is no angle)
-bool joystick_analog_angle( int j, float *angle )
+bool joystick_analog_angle(int j, float *angle)
 {
 	assert(j < joysticks);
 	
@@ -110,7 +123,7 @@ bool joystick_analog_angle( int j, float *angle )
  * buttons has been pressed or that one of the assigned axes/hats has been moved
  * in the assigned direction
  */
-int check_assigned( SDL_Joystick *joystick_handle, const Joystick_assignment assignment[2] )
+int check_assigned(SDL_Joystick *joystick_handle, const Joystick_assignment assignment[2])
 {
 	int result = 0;
 	
@@ -159,7 +172,7 @@ int check_assigned( SDL_Joystick *joystick_handle, const Joystick_assignment ass
 }
 
 // updates joystick state
-void poll_joystick( int j )
+void poll_joystick(int j)
 {
 	assert(j < joysticks);
 	
@@ -195,7 +208,7 @@ void poll_joystick( int j )
 	{
 		bool old = joystick[j].action[d];
 		
-		joystick[j].action[d] = check_assigned(joystick[j].handle, joystick[j].assignment[d + COUNTOF(joystick[j].direction)]);
+		joystick[j].action[d] = check_assigned(joystick[j].handle, joystick[j].assignment[d + COUNTOF(joystick[j].direction)]) > (joystick_analog_max / 2);
 		joydown |= joystick[j].action[d];
 		
 		joystick[j].action_pressed[d] = joystick[j].action[d] && (!old || repeat);
@@ -211,7 +224,7 @@ void poll_joystick( int j )
 }
 
 // updates all joystick states
-void poll_joysticks( void )
+void poll_joysticks(void)
 {
 	joydown = false;
 	
@@ -220,15 +233,13 @@ void poll_joysticks( void )
 }
 
 // sends SDL KEYDOWN and KEYUP events for a key
-void push_key( SDLKey key )
+void push_key(SDL_Scancode key)
 {
 	SDL_Event e;
 	
 	memset(&e.key.keysym, 0, sizeof(e.key.keysym));
 	
-	e.key.keysym.sym = key;
-	e.key.keysym.unicode = key;
-	
+	e.key.keysym.scancode = key;
 	e.key.state = SDL_RELEASED;
 	
 	e.type = SDL_KEYDOWN;
@@ -239,44 +250,12 @@ void push_key( SDLKey key )
 }
 
 // helps us be lazy by pretending joysticks are a keyboard (useful for menus)
-void push_joysticks_as_keyboard( void )
+void push_joysticks_as_keyboard(void)
 {
-	const SDLKey confirm = SDLK_RETURN, cancel = SDLK_ESCAPE;
-	const SDLKey direction[4] = { SDLK_UP, SDLK_RIGHT, SDLK_DOWN, SDLK_LEFT };
+	const SDL_Scancode confirm = SDL_SCANCODE_RETURN, cancel = SDL_SCANCODE_ESCAPE;
+	const SDL_Scancode direction[4] = { SDL_SCANCODE_UP, SDL_SCANCODE_RIGHT, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT };
 	
 	poll_joysticks();
-#ifdef TARGET_PS2
-	{
-		static int pj_log = 0;
-		if (pj_log < 20) {
-			char buf[80];
-			sprintf(buf, "pjk: j0.input=%d j0.confirm=%d j0.cancel=%d hat0=%d", joystick[0].input_pressed, joystick[0].confirm, joystick[0].cancel, SDL_JoystickGetHat(joystick[0].handle,0));
-			ps2_log(buf);
-			pj_log++;
-		}
-	}
-#endif
-#ifdef TARGET_PS2
-	{
-		static int log_count = 0;
-		if (log_count < 3) {
-			for (int j = 0; j < joysticks; j++) {
-				if (joystick[j].handle == NULL) continue;
-				char buf[256];
-				int axes = SDL_JoystickNumAxes(joystick[j].handle);
-				int buttons = SDL_JoystickNumButtons(joystick[j].handle);
-				int hats = SDL_JoystickNumHats(joystick[j].handle);
-				sprintf(buf, "joy%d: axes=%d btns=%d hats=%d", j, axes, buttons, hats);
-				ps2_log(buf);
-				for (int a = 0; a < axes && a < 4; a++) {
-					sprintf(buf, "  axis%d=%d", a, SDL_JoystickGetAxis(joystick[j].handle, a));
-					ps2_log(buf);
-				}
-			}
-			log_count++;
-		}
-	}
-#endif
 	
 	for (int j = 0; j < joysticks; j++)
 	{
@@ -297,16 +276,15 @@ void push_joysticks_as_keyboard( void )
 }
 
 // initializes SDL joystick system and loads assignments for joysticks found
-void init_joysticks( void )
+void init_joysticks(void)
 {
-	#ifdef TARGET_PS2
-#endif
 	if (ignore_joystick)
 		return;
 	
-	if (SDL_InitSubSystem(SDL_INIT_JOYSTICK))
+	if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) != 0)
 	{
-		fprintf(stderr, "warning: failed to initialize joystick system: %s\n", SDL_GetError());
+		logWarn("Failed to initialize SDL joystick: %s", SDL_GetError());
+		ignore_joystick = true;
 		return;
 	}
 	
@@ -322,33 +300,24 @@ void init_joysticks( void )
 		joystick[j].handle = SDL_JoystickOpen(j);
 		if (joystick[j].handle != NULL)
 		{
-			printf("joystick detected: %s ", SDL_JoystickName(j));
-			printf("(%d axes, %d buttons, %d hats)\n", 
-			       SDL_JoystickNumAxes(joystick[j].handle),
-			       SDL_JoystickNumButtons(joystick[j].handle),
-			       SDL_JoystickNumHats(joystick[j].handle));
+			logInfo("Joystick detected: %s (%d axes, %d buttons, %d hats)",
+				SDL_JoystickName(joystick[j].handle),
+				SDL_JoystickNumAxes(joystick[j].handle),
+				SDL_JoystickNumButtons(joystick[j].handle),
+				SDL_JoystickNumHats(joystick[j].handle));
 			
-			if (!load_joystick_assignments(j))
+			if (!load_joystick_assignments(&opentyrian_config, j))
 				reset_joystick_assignments(j);
 		}
 	}
 	
-	#ifdef TARGET_PS2
-	{
-		char buf[80];
-		sprintf(buf, "joysticks detected: %d", joysticks);
-		ps2_log(buf);
-	}
-#endif
 	if (joysticks == 0)
-		printf("no joysticks detected\n");
+		logInfo("No joysticks detected.");
 }
 
 // deinitializes SDL joystick system and saves joystick assignments
-void deinit_joysticks( void )
+void deinit_joysticks(void)
 {
-	#ifdef TARGET_PS2
-#endif
 	if (ignore_joystick)
 		return;
 	
@@ -356,7 +325,7 @@ void deinit_joysticks( void )
 	{
 		if (joystick[j].handle != NULL)
 		{
-			save_joystick_assignments(j);
+			save_joystick_assignments(&opentyrian_config, j);
 			SDL_JoystickClose(joystick[j].handle);
 		}
 	}
@@ -366,7 +335,7 @@ void deinit_joysticks( void )
 	SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 }
 
-void reset_joystick_assignments( int j )
+void reset_joystick_assignments(int j)
 {
 	assert(j < joysticks);
 	
@@ -403,105 +372,108 @@ void reset_joystick_assignments( int j )
 			}
 		}
 	}
+
+#ifdef PS2
+	// Second buttons: Square and Triangle for firing, L2 and R2 for sidekicks.
+	static const int secondButtons[4] = { 6, 7, 8, 9 };
+	for (uint i = 0; i < COUNTOF(secondButtons); ++i)
+	{
+		joystick[j].assignment[4 + i][1].type = BUTTON;
+		joystick[j].assignment[4 + i][1].num = secondButtons[i];
+	}
+#endif
 	
 	joystick[j].analog = false;
 	joystick[j].sensitivity = 5;
 	joystick[j].threshold = 5;
 }
 
-bool load_joystick_assignments( int j )
+static const char* const assignment_names[] =
 {
-	cJSON *root = load_json("joystick.conf");
-	if (root == NULL)
+	"up",
+	"right",
+	"down",
+	"left",
+	"fire",
+	"change fire",
+	"left sidekick",
+	"right sidekick",
+	"menu",
+	"pause",
+};
+
+bool load_joystick_assignments(Config *config, int j)
+{
+	ConfigSection *section = config_find_section(config, "joystick", SDL_JoystickName(joystick[j].handle));
+	if (section == NULL)
 		return false;
 	
-	cJSON *config = cJSON_GetObjectItem(root, SDL_JoystickName(j));
-	if (config == NULL)
+	if (!config_get_bool_option(section, "analog", &joystick[j].analog))
+		joystick[j].analog = false;
+	
+	joystick[j].sensitivity = config_get_or_set_int_option(section, "sensitivity", 5);
+
+	joystick[j].threshold = config_get_or_set_int_option(section, "threshold", 5);
+	
+	for (size_t a = 0; a < COUNTOF(assignment_names); ++a)
 	{
-		cJSON_Delete(root);
-		return false;
-	}
-	
-	cJSON *setting;
-	
-	if ((setting = cJSON_GetObjectItem(config, "analog")))
-		joystick[j].analog = (setting->type == cJSON_True);
-	
-	if ((setting = cJSON_GetObjectItem(config, "sensitivity")))
-		joystick[j].sensitivity = setting->valueint;
-	
-	if ((setting = cJSON_GetObjectItem(config, "threshold")))
-		joystick[j].threshold = setting->valueint;
-	
-	if ((setting = cJSON_GetObjectItem(config, "assignments")))
-	{
-		for (uint i = 0; i < COUNTOF(joystick->assignment); ++i)
+		for (unsigned int i = 0; i < COUNTOF(joystick[j].assignment[a]); ++i)
+			joystick[j].assignment[a][i].type = NONE;
+		
+		ConfigOption *option = config_get_option(section, assignment_names[a]);
+		if (option == NULL)
+			continue;
+		
+		foreach_option_i_value(i, value, option)
 		{
-			cJSON *assignments = cJSON_GetArrayItem(setting, i);
-			if (assignments == NULL)
+			if (i >= COUNTOF(joystick[j].assignment[a]))
 				break;
 			
-			for (uint k = 0; k < COUNTOF(*joystick->assignment); ++k)
-			{
-				cJSON *assignment = cJSON_GetArrayItem(assignments, k);
-				if (assignment)
-					code_to_assignment(&joystick[j].assignment[i][k], assignment->valuestring);
-			}
+			code_to_assignment(&joystick[j].assignment[a][i], value);
 		}
 	}
-	
-	cJSON_Delete(root);
 	
 	return true;
 }
 
-bool save_joystick_assignments( int j )
+bool save_joystick_assignments(Config *config, int j)
 {
-	cJSON *root = load_json("joystick.conf");
-	if (root == NULL)
-		root = cJSON_CreateObject();
+	ConfigSection *section = config_find_or_add_section(config, "joystick", SDL_JoystickName(joystick[j].handle));
+	if (section == NULL)
+		exit(EXIT_FAILURE);  // out of memory
 	
-	cJSON *config = cJSON_CreateOrGetObjectItem(root, SDL_JoystickName(j));
-	cJSON_ForceType(config, cJSON_Object);
+	config_set_bool_option(section, "analog", joystick[j].analog, NO_YES);
 	
-	cJSON *setting;
+	config_set_int_option(section, "sensitivity", joystick[j].sensitivity);
 	
-	setting = cJSON_CreateOrGetObjectItem(config, "analog");
-	cJSON_SetBoolean(setting, joystick[j].analog);
+	config_set_int_option(section, "threshold", joystick[j].threshold);
 	
-	setting = cJSON_CreateOrGetObjectItem(config, "sensitivity");
-	cJSON_SetNumber(setting, joystick[j].sensitivity);
-	
-	setting = cJSON_CreateOrGetObjectItem(config, "threshold");
-	cJSON_SetNumber(setting, joystick[j].threshold);
-	
-	setting = cJSON_CreateOrGetObjectItem(config, "assignments");
-	cJSON_ForceType(setting, cJSON_Array);
-	cJSON_ClearArray(setting);
-	
-	for (uint i = 0; i < COUNTOF(joystick->assignment); ++i)
+	for (size_t a = 0; a < COUNTOF(assignment_names); ++a)
 	{
-		cJSON *assignments;
-		cJSON_AddItemToArray(setting, assignments = cJSON_CreateArray());
+		ConfigOption *option = config_set_option(section, assignment_names[a], NULL);
+		if (option == NULL)
+			exit(EXIT_FAILURE);  // out of memory
 		
-		for (uint k = 0; k < COUNTOF(*joystick->assignment); ++k)
+		option = config_set_value(option, NULL);
+		if (option == NULL)
+			exit(EXIT_FAILURE);  // out of memory
+
+		for (size_t i = 0; i < COUNTOF(joystick[j].assignment[a]); ++i)
 		{
-			if (joystick[j].assignment[i][k].type == NONE)
+			if (joystick[j].assignment[a][i].type == NONE)
 				continue;
 			
-			cJSON_AddItemToArray(assignments, cJSON_CreateString(assignment_to_code(&joystick[j].assignment[i][k])));
+			option = config_add_value(option, assignment_to_code(&joystick[j].assignment[a][i]));
+			if (option == NULL)
+				exit(EXIT_FAILURE);  // out of memory
 		}
 	}
-	
-	save_json(root, "joystick.conf");
-	
-	cJSON_Delete(root);
 	
 	return true;
 }
 
 // fills buffer with comma separated list of assigned joystick functions
-void joystick_assignments_to_string( char *buffer, size_t buffer_len, const Joystick_assignment *assignments )
+void joystick_assignments_to_string(char *buffer, size_t buffer_len, const Joystick_assignment *assignments)
 {
 	strncpy(buffer, "", buffer_len);
 	
@@ -522,7 +494,7 @@ void joystick_assignments_to_string( char *buffer, size_t buffer_len, const Joys
 }
 
 // reverse of assignment_to_code()
-void code_to_assignment( Joystick_assignment *assignment, const char *buffer )
+void code_to_assignment(Joystick_assignment *assignment, const char *buffer)
 {
 	memset(assignment, 0, sizeof(*assignment));
 	
@@ -549,7 +521,7 @@ void code_to_assignment( Joystick_assignment *assignment, const char *buffer )
  * two of these per direction/action is all that can fit on the joystick config screen,
  * assuming two digits for the axis/button/hat number
  */
-const char *assignment_to_code( const Joystick_assignment *assignment )
+const char *assignment_to_code(const Joystick_assignment *assignment)
 {
 	static char name[7];
 	
@@ -584,7 +556,7 @@ const char *assignment_to_code( const Joystick_assignment *assignment )
 // captures joystick input for configuring assignments
 // returns false if non-joystick input was detected
 // TODO: input from joystick other than the one being configured probably should not be ignored
-bool detect_joystick_assignment( int j, Joystick_assignment *assignment )
+bool detect_joystick_assignment(int j, Joystick_assignment *assignment)
 {
 	// get initial joystick state to compare against to see if anything was pressed
 	
@@ -605,12 +577,20 @@ bool detect_joystick_assignment( int j, Joystick_assignment *assignment )
 	
 	bool detected = false;
 	
-	do
+	while (true)
 	{
-		setjasondelay(1);
+		setFrameCount(1);
 		
-		SDL_JoystickUpdate();
-		
+		NETWORK_KEEP_ALIVE();
+
+		delayUntilElapsed();
+
+		handleSdlEvents();
+
+#ifdef PS2
+		SDL_JoystickUpdate();  // not done by the event loop
+#endif
+
 		for (int i = 0; i < axes; ++i)
 		{
 			Sint16 temp = SDL_JoystickGetAxis(joystick[j].handle, i);
@@ -668,12 +648,9 @@ bool detect_joystick_assignment( int j, Joystick_assignment *assignment )
 			}
 		}
 		
-		service_SDL_events(true);
-		JE_showVGA();
-		
-		wait_delay();
+		if (detected || hasInput(INPUT_NO_MOTION))
+			break;
 	}
-	while (!detected && !newkey && !newmouse);
 	
 	free(axis);
 	free(button);
@@ -683,7 +660,7 @@ bool detect_joystick_assignment( int j, Joystick_assignment *assignment )
 }
 
 // compares relevant parts of joystick assignments for equality
-bool joystick_assignment_cmp( const Joystick_assignment *a, const Joystick_assignment *b )
+bool joystick_assignment_cmp(const Joystick_assignment *a, const Joystick_assignment *b)
 {
 	if (a->type == b->type)
 	{
@@ -705,4 +682,3 @@ bool joystick_assignment_cmp( const Joystick_assignment *a, const Joystick_assig
 	
 	return false;
 }
-

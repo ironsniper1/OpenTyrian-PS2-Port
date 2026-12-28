@@ -23,12 +23,178 @@
  * Copyright (C) 1998-2001 Ken Silverman
  * Ken Silverman's official web site: "http://www.advsys.net/ken"
  */
-
+#include "opl.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h> // rand()
 #include <string.h> // memset()
-#include "opl.h"
+
+// Define OPL_SINGLE_PRECISION where double precision has to be emulated.
+#ifdef PS2
+#define OPL_SINGLE_PRECISION
+#endif
+
+#ifdef OPL_SINGLE_PRECISION
+#define fltype float
+#else
+#define fltype double
+#endif
+
+ /*
+ define attribution that inlines/forces inlining of a function (optional)
+ */
+#define OPL_INLINE inline
+
+
+#if defined(OPLTYPE_IS_OPL3)
+#define NUM_CHANNELS	18
+#else
+#define NUM_CHANNELS	9
+#endif
+
+#define MAXOPERATORS	(NUM_CHANNELS*2)
+
+
+#define FL05	((fltype)0.5)
+#define FL2		((fltype)2.0)
+#define PI		((fltype)3.1415926535897932384626433832795)
+
+
+#define FIXEDPT			0x10000		// fixed-point calculations using 16+16
+#define FIXEDPT_LFO		0x1000000	// fixed-point calculations using 8+24
+
+#define WAVEPREC		1024		// waveform precision (10 bits)
+
+#define INTFREQU		((fltype)(14318180.0 / 288.0))		// clocking of the chip
+
+
+#define OF_TYPE_ATT			0
+#define OF_TYPE_DEC			1
+#define OF_TYPE_REL			2
+#define OF_TYPE_SUS			3
+#define OF_TYPE_SUS_NOKEEP	4
+#define OF_TYPE_OFF			5
+
+#define ARC_CONTROL			0x00
+#define ARC_TVS_KSR_MUL		0x20
+#define ARC_KSL_OUTLEV		0x40
+#define ARC_ATTR_DECR		0x60
+#define ARC_SUSL_RELR		0x80
+#define ARC_FREQ_NUM		0xa0
+#define ARC_KON_BNUM		0xb0
+#define ARC_PERC_MODE		0xbd
+#define ARC_FEEDBACK		0xc0
+#define ARC_WAVE_SEL		0xe0
+
+#define ARC_SECONDSET		0x100	// second operator set for OPL3
+
+#if defined(OPLTYPE_IS_OPL3)
+#define ARC_SECONDSET_MASK	0x100
+#else
+#define ARC_SECONDSET_MASK	0
+#endif
+
+
+#define OP_ACT_OFF			0x00
+#define OP_ACT_NORMAL		0x01	// regular channel activated (bitmasked)
+#define OP_ACT_PERC			0x02	// percussion channel activated (bitmasked)
+
+#define BLOCKBUF_SIZE		512
+
+
+ // vibrato constants
+#define VIBTAB_SIZE			8
+#define VIBFAC				70/50000		// no braces, integer mul/div
+
+ // tremolo constants and table
+#define TREMTAB_SIZE		53
+#define TREM_FREQ			((fltype)(3.7))			// tremolo at 3.7hz
+
+
+ /* operator struct definition
+ For OPL2 all 9 channels consist of two operators each, carrier and modulator.
+ Channel x has operators x as modulator and operators (9+x) as carrier.
+ For OPL3 all 18 channels consist either of two operators (2op mode) or four
+ operators (4op mode) which is determined through register4 of the second
+ adlib register set.
+ Only the channels 0,1,2 (first set) and 9,10,11 (second set) can act as
+ 4op channels. The two additional operators for a channel y come from the
+ 2op channel y+3 so the operators y, (9+y), y+3, (9+y)+3 make up a 4op
+ channel.
+ */
+typedef struct operator_struct {
+	Bit32s cval, lastcval;			// current output/last output (used for feedback)
+	Bit32u tcount, wfpos, tinc;		// time (position in waveform) and time increment
+	fltype amp, step_amp;			// and amplification (envelope)
+	fltype vol;						// volume
+	fltype sustain_level;			// sustain level
+	Bit32s mfbi;					// feedback amount
+	fltype a0, a1, a2, a3;			// attack rate function coefficients
+	fltype decaymul, releasemul;	// decay/release rate functions
+#ifdef OPL_SINGLE_PRECISION
+	fltype amp_err;					// rounding error of amp
+#endif
+	Bit32u op_state;				// current state of operator (attack/decay/sustain/release/off)
+	Bit32u toff;
+	Bit32s freq_high;				// highest three bits of the frequency, used for vibrato calculations
+	Bit16s* cur_wform;				// start of selected waveform
+	Bit32u cur_wmask;				// mask for selected waveform
+	Bit32u act_state;				// activity state (regular, percussion)
+	bool sus_keep;					// keep sustain level when decay finished
+	bool vibrato,tremolo;			// vibrato/tremolo enable bits
+
+									// variables used to provide non-continuous envelopes
+	Bit32u generator_pos;			// for non-standard sample rates we need to determine how many samples have passed
+	Bits cur_env_step;				// current (standardized) sample position
+	Bits env_step_a,env_step_d,env_step_r;	// number of std samples of one step (for attack/decay/release mode)
+	Bit8u step_skip_pos_a;			// position of 8-cyclic step skipping (always 2^x to check against mask)
+	Bits env_step_skip_a;			// bitmask that determines if a step is skipped (respective bit is zero then)
+
+#if defined(OPLTYPE_IS_OPL3)
+	bool is_4op,is_4op_attached;	// base of a 4op channel/part of a 4op channel
+	Bit32s left_pan,right_pan;		// opl3 stereo panning amount
+#endif
+} op_type;
+
+// per-chip variables
+static op_type op[MAXOPERATORS];
+
+static Bits int_samplerate;
+
+static Bit8u status;
+static Bit32u opl_index;
+#if defined(OPLTYPE_IS_OPL3)
+static Bit8u adlibreg[512];	// adlib register set (including second set)
+static Bit8u wave_sel[44];		// waveform selection
+#else
+static Bit8u adlibreg[256];	// adlib register set
+static Bit8u wave_sel[22];		// waveform selection
+#endif
+
+
+						// vibrato/tremolo increment/counter
+static Bit32u vibtab_pos;
+static Bit32u vibtab_add;
+static Bit32u tremtab_pos;
+static Bit32u tremtab_add;
+
+
+// enable an operator
+void enable_operator(Bitu regbase, op_type* op_pt, Bit32u act_type);
+
+// functions to change parameters of an operator
+void change_frequency(Bitu chanbase, Bitu regbase, op_type* op_pt);
+
+void change_attackrate(Bitu regbase, op_type* op_pt);
+void change_decayrate(Bitu regbase, op_type* op_pt);
+void change_releaserate(Bitu regbase, op_type* op_pt);
+void change_sustainlevel(Bitu regbase, op_type* op_pt);
+void change_waveform(Bitu regbase, op_type* op_pt);
+void change_keepsustain(Bitu regbase, op_type* op_pt);
+void change_vibrato(Bitu regbase, op_type* op_pt);
+void change_feedback(Bitu chanbase, op_type* op_pt);
+
 
 static Bit32u generator_add;	// should be a chip parameter
 
@@ -48,14 +214,13 @@ static Bit32s vibval_var2[BLOCKBUF_SIZE];
 //static Bit32s vibval_var3[BLOCKBUF_SIZE];
 //static Bit32s vibval_var4[BLOCKBUF_SIZE];
 
-// vibrato/trmolo value table pointers
+// vibrato value table pointers
 static Bit32s *vibval1, *vibval2, *vibval3, *vibval4;
-static Bit32s *tremval1, *tremval2, *tremval3, *tremval4;
 
 
-// key scale level lookup table
-static const fltype kslmul[4] = {
-	0.0, 0.5, 0.25, 1.0		// -> 0, 3, 1.5, 6 dB/oct
+// key scale level lookup table, times 4
+static const Bit8u kslmul4[4] = {
+	0, 2, 1, 4		// -> 0, 3, 1.5, 6 dB/oct
 };
 
 // frequency multiplicator lookup table
@@ -63,7 +228,11 @@ static const fltype frqmul_tab[16] = {
 	0.5,1,2,3,4,5,6,7,8,9,10,10,12,12,15,15
 };
 // calculated frequency multiplication values (depend on sampling rate)
+#ifdef OPL_SINGLE_PRECISION
+static uint64_t frqmul[16];		// 32+32 fixed-point; a float would detune
+#else
 static fltype frqmul[16];
+#endif
 
 // key scale levels
 static Bit8u kslev[8][16];
@@ -96,7 +265,7 @@ static const Bit8u regbase2op[22] = {
 
 
 // start of the waveform
-static Bit32u waveform[8] = {
+static const Bit32u waveform[8] = {
 	WAVEPREC,
 	WAVEPREC>>1,
 	WAVEPREC,
@@ -108,7 +277,7 @@ static Bit32u waveform[8] = {
 };
 
 // length of the waveform as mask
-static Bit32u wavemask[8] = {
+static const Bit32u wavemask[8] = {
 	WAVEPREC-1,
 	WAVEPREC-1,
 	(WAVEPREC>>1)-1,
@@ -120,7 +289,7 @@ static Bit32u wavemask[8] = {
 };
 
 // where the first entry resides
-static Bit32u wavestart[8] = {
+static const Bit32u wavestart[8] = {
 	0,
 	WAVEPREC>>1,
 	0,
@@ -132,18 +301,40 @@ static Bit32u wavestart[8] = {
 };
 
 // envelope generator function constants
-static fltype attackconst[4] = {
+static const fltype attackconst[4] = {
 	(fltype)(1/2.82624),
 	(fltype)(1/2.25280),
 	(fltype)(1/1.88416),
 	(fltype)(1/1.59744)
 };
-static fltype decrelconst[4] = {
+static const fltype decrelconst[4] = {
 	(fltype)(1/39.28064),
 	(fltype)(1/31.41608),
 	(fltype)(1/26.17344),
 	(fltype)(1/22.44608)
 };
+
+
+// Envelopes change by as little as a millionth per sample, which is lost in the
+// rounding of a single precision amplitude.  So in single precision the
+// coefficients (a1, decaymul, releasemul) are stored less 1, which makes them
+// describe the change, and the rounding error is carried along (Kahan summation).
+#ifdef OPL_SINGLE_PRECISION
+#define COEF_BIAS	1.0
+#define SET_AMP(op_pt, value)	((op_pt)->amp = (value), (op_pt)->amp_err = 0.0f)
+
+OPL_INLINE static void add_amp(op_type* op_pt, fltype delta) {
+	fltype y = delta - op_pt->amp_err;
+	fltype sum = op_pt->amp + y;
+	op_pt->amp_err = (sum - op_pt->amp) - y;
+	op_pt->amp = sum;
+}
+#define MUL_AMP(op_pt, mul)	add_amp(op_pt, (op_pt)->amp*(mul))
+#else
+#define COEF_BIAS	0.0
+#define SET_AMP(op_pt, value)	((op_pt)->amp = (value))
+#define MUL_AMP(op_pt, mul)	((op_pt)->amp *= (mul))
+#endif
 
 
 void operator_advance(op_type* op_pt, Bit32s vib) {
@@ -203,7 +394,7 @@ void operator_output(op_type* op_pt, Bit32s modulator, Bit32s trem) {
 		// step_amp: 0.0 to 1.0
 		// vol  : 1/2^14 to 1/2^29 (/0x4000; /1../0x8000)
 
-		op_pt->cval = (Bit32s)(op_pt->step_amp*op_pt->vol*op_pt->cur_wform[i&op_pt->cur_wmask]*trem/16.0);
+		op_pt->cval = (Bit32s)(op_pt->step_amp*op_pt->vol*op_pt->cur_wform[i&op_pt->cur_wmask]*trem/(fltype)16.0);
 	}
 }
 
@@ -217,33 +408,40 @@ void operator_off(op_type* op_pt) {
 // or when the keep-sustained bit is turned off (->sustain_nokeep)
 void operator_sustain(op_type* op_pt) {
 	Bit32u num_steps_add = op_pt->generator_pos/FIXEDPT;	// number of (standardized) samples
-	for (Bit32u ct=0; ct<num_steps_add; ct++) {
-		op_pt->cur_env_step++;
-	}
+	op_pt->cur_env_step += num_steps_add;
 	op_pt->generator_pos -= num_steps_add*FIXEDPT;
+}
+
+// Advances the sample counter.  Returns whether it passed a multiple of the step
+// size, which is a power of two that is given as a mask.
+//
+// While an operator is off its generator_pos keeps increasing, so the first
+// call after it is turned on can be for up to 65535 samples.
+OPL_INLINE static bool advance_env_step(op_type* op_pt, Bit32u num_steps_add, Bits mask) {
+	Bitu old_step = op_pt->cur_env_step;
+	Bitu new_step = old_step + num_steps_add;
+	op_pt->cur_env_step = new_step;
+	return ((old_step ^ new_step) & ~(Bitu)mask) != 0;
 }
 
 // operator in release mode, if output level reaches zero the operator is turned off
 void operator_release(op_type* op_pt) {
 	// ??? boundary?
-	if (op_pt->amp > 0.00000001) {
+	if (op_pt->amp > (fltype)0.00000001) {
 		// release phase
-		op_pt->amp *= op_pt->releasemul;
+		MUL_AMP(op_pt, op_pt->releasemul);
 	}
 
 	Bit32u num_steps_add = op_pt->generator_pos/FIXEDPT;	// number of (standardized) samples
-	for (Bit32u ct=0; ct<num_steps_add; ct++) {
-		op_pt->cur_env_step++;						// sample counter
-		if ((op_pt->cur_env_step & op_pt->env_step_r)==0) {
-			if (op_pt->amp <= 0.00000001) {
-				// release phase finished, turn off this operator
-				op_pt->amp = 0.0;
-				if (op_pt->op_state == OF_TYPE_REL) {
-					op_pt->op_state = OF_TYPE_OFF;
-				}
+	if (advance_env_step(op_pt, num_steps_add, op_pt->env_step_r)) {
+		if (op_pt->amp <= (fltype)0.00000001) {
+			// release phase finished, turn off this operator
+			SET_AMP(op_pt, 0.0);
+			if (op_pt->op_state == OF_TYPE_REL) {
+				op_pt->op_state = OF_TYPE_OFF;
 			}
-			op_pt->step_amp = op_pt->amp;
 		}
+		op_pt->step_amp = op_pt->amp;
 	}
 	op_pt->generator_pos -= num_steps_add*FIXEDPT;
 }
@@ -253,26 +451,23 @@ void operator_release(op_type* op_pt) {
 void operator_decay(op_type* op_pt) {
 	if (op_pt->amp > op_pt->sustain_level) {
 		// decay phase
-		op_pt->amp *= op_pt->decaymul;
+		MUL_AMP(op_pt, op_pt->decaymul);
 	}
 
 	Bit32u num_steps_add = op_pt->generator_pos/FIXEDPT;	// number of (standardized) samples
-	for (Bit32u ct=0; ct<num_steps_add; ct++) {
-		op_pt->cur_env_step++;
-		if ((op_pt->cur_env_step & op_pt->env_step_d)==0) {
-			if (op_pt->amp <= op_pt->sustain_level) {
-				// decay phase finished, sustain level reached
-				if (op_pt->sus_keep) {
-					// keep sustain level (until turned off)
-					op_pt->op_state = OF_TYPE_SUS;
-					op_pt->amp = op_pt->sustain_level;
-				} else {
-					// next: release phase
-					op_pt->op_state = OF_TYPE_SUS_NOKEEP;
-				}
+	if (advance_env_step(op_pt, num_steps_add, op_pt->env_step_d)) {
+		if (op_pt->amp <= op_pt->sustain_level) {
+			// decay phase finished, sustain level reached
+			if (op_pt->sus_keep) {
+				// keep sustain level (until turned off)
+				op_pt->op_state = OF_TYPE_SUS;
+				SET_AMP(op_pt, op_pt->sustain_level);
+			} else {
+				// next: release phase
+				op_pt->op_state = OF_TYPE_SUS_NOKEEP;
 			}
-			op_pt->step_amp = op_pt->amp;
 		}
+		op_pt->step_amp = op_pt->amp;
 	}
 	op_pt->generator_pos -= num_steps_add*FIXEDPT;
 }
@@ -280,16 +475,24 @@ void operator_decay(op_type* op_pt) {
 // operator in attack mode, if full output level is reached,
 // the operator is switched into decay mode
 void operator_attack(op_type* op_pt) {
+#ifdef OPL_SINGLE_PRECISION
+	add_amp(op_pt, ((op_pt->a3*op_pt->amp + op_pt->a2)*op_pt->amp + op_pt->a1)*op_pt->amp + op_pt->a0);
+#else
 	op_pt->amp = ((op_pt->a3*op_pt->amp + op_pt->a2)*op_pt->amp + op_pt->a1)*op_pt->amp + op_pt->a0;
+#endif
 
 	Bit32u num_steps_add = op_pt->generator_pos/FIXEDPT;		// number of (standardized) samples
-	for (Bit32u ct=0; ct<num_steps_add; ct++) {
-		op_pt->cur_env_step++;	// next sample
-		if ((op_pt->cur_env_step & op_pt->env_step_a)==0) {		// check if next step already reached
-			if (op_pt->amp > 1.0) {
+	Bitu old_step = op_pt->cur_env_step;
+	if (advance_env_step(op_pt, num_steps_add, op_pt->env_step_a)) {	// check if next step already reached
+		Bitu step_size = (Bitu)op_pt->env_step_a + 1;
+		Bitu steps = (Bitu)op_pt->cur_env_step/step_size - old_step/step_size;
+		// step skipping repeats every 8 steps
+		if (steps > 16) steps = 8 + (steps & 7);
+		for (; steps>0; steps--) {
+			if (op_pt->amp > (fltype)1.0) {
 				// attack phase finished, next: decay
 				op_pt->op_state = OF_TYPE_DEC;
-				op_pt->amp = 1.0;
+				SET_AMP(op_pt, 1.0);
 				op_pt->step_amp = 1.0;
 			}
 			op_pt->step_skip_pos_a <<= 1;
@@ -305,7 +508,7 @@ void operator_attack(op_type* op_pt) {
 
 typedef void (*optype_fptr)(op_type*);
 
-optype_fptr opfuncs[6] = {
+const optype_fptr opfuncs[6] = {
 	operator_attack,
 	operator_decay,
 	operator_release,
@@ -314,22 +517,48 @@ optype_fptr opfuncs[6] = {
 	operator_off
 };
 
+// Results of the exponentials that register changes need.  Songs change registers
+// constantly, and there are only this many different results.
+#define NUM_RATES	19	// 1..15 + (0..15)/4
+static fltype attack_table[NUM_RATES][4];
+static fltype decrel_table[NUM_RATES][4];
+static fltype sustain_table[16];
+static fltype volume_table[63*4 + 56*4 + 1];	// in steps of 0.25
+
+static void init_tables(void) {
+	for (int rate=1; rate<NUM_RATES; rate++) {
+		for (int i=0; i<4; i++) {
+			attack_table[rate][i] = (fltype)(pow(2.0,(double)rate-1)*(double)attackconst[i]*(double)recipsamp);
+
+			double f = -7.4493*(double)decrelconst[i]*(double)recipsamp;
+			decrel_table[rate][i] = (fltype)(pow(2.0,f*pow(2.0,(double)rate))-COEF_BIAS);
+		}
+	}
+
+	// should be 0.0 when sustainlevel==15 (max)
+	for (int i=0; i<15; i++) sustain_table[i] = (fltype)(pow(2.0,(double)i * (-0.5)));
+	sustain_table[15] = 0.0;
+
+	for (size_t i=0; i<sizeof(volume_table)/sizeof(*volume_table); i++)
+		volume_table[i] = (fltype)(pow(2.0,i*0.25 * -0.125 - 14));
+}
+
 void change_attackrate(Bitu regbase, op_type* op_pt) {
 	Bits attackrate = adlibreg[ARC_ATTR_DECR+regbase]>>4;
 	if (attackrate) {
-		fltype f = (fltype)(pow(FL2,(fltype)attackrate+(op_pt->toff>>2)-1)*attackconst[op_pt->toff&3]*recipsamp);
+		fltype f = attack_table[attackrate+(op_pt->toff>>2)][op_pt->toff&3];
 		// attack rate coefficients
-		op_pt->a0 = (fltype)(0.0377*f);
-		op_pt->a1 = (fltype)(10.73*f+1);
-		op_pt->a2 = (fltype)(-17.57*f);
-		op_pt->a3 = (fltype)(7.42*f);
+		op_pt->a0 = (fltype)0.0377*f;
+		op_pt->a1 = (fltype)10.73*f+(fltype)(1.0-COEF_BIAS);
+		op_pt->a2 = (fltype)-17.57*f;
+		op_pt->a3 = (fltype)7.42*f;
 
 		Bits step_skip = attackrate*4 + op_pt->toff;
 		Bits steps = step_skip >> 2;
 		op_pt->env_step_a = (1<<(steps<=12?12-steps:0))-1;
 
 		Bits step_num = (step_skip<=48)?(4-(step_skip&3)):0;
-		static Bit8u step_skip_mask[5] = {0xff, 0xfe, 0xee, 0xba, 0xaa}; 
+		static const Bit8u step_skip_mask[5] = {0xff, 0xfe, 0xee, 0xba, 0xaa}; 
 		op_pt->env_step_skip_a = step_skip_mask[step_num];
 
 #if defined(OPLTYPE_IS_OPL3)
@@ -338,14 +567,14 @@ void change_attackrate(Bitu regbase, op_type* op_pt) {
 		if (step_skip>=62) {
 #endif
 			op_pt->a0 = (fltype)(2.0);	// something that triggers an immediate transition to amp:=1.0
-			op_pt->a1 = (fltype)(0.0);
+			op_pt->a1 = (fltype)(0.0-COEF_BIAS);
 			op_pt->a2 = (fltype)(0.0);
 			op_pt->a3 = (fltype)(0.0);
 		}
 	} else {
 		// attack disabled
 		op_pt->a0 = 0.0;
-		op_pt->a1 = 1.0;
+		op_pt->a1 = (fltype)(1.0-COEF_BIAS);
 		op_pt->a2 = 0.0;
 		op_pt->a3 = 0.0;
 		op_pt->env_step_a = 0;
@@ -357,12 +586,11 @@ void change_decayrate(Bitu regbase, op_type* op_pt) {
 	Bits decayrate = adlibreg[ARC_ATTR_DECR+regbase]&15;
 	// decaymul should be 1.0 when decayrate==0
 	if (decayrate) {
-		fltype f = (fltype)(-7.4493*decrelconst[op_pt->toff&3]*recipsamp);
-		op_pt->decaymul = (fltype)(pow(FL2,f*pow(FL2,(fltype)(decayrate+(op_pt->toff>>2)))));
+		op_pt->decaymul = decrel_table[decayrate+(op_pt->toff>>2)][op_pt->toff&3];
 		Bits steps = (decayrate*4 + op_pt->toff) >> 2;
 		op_pt->env_step_d = (1<<(steps<=12?12-steps:0))-1;
 	} else {
-		op_pt->decaymul = 1.0;
+		op_pt->decaymul = (fltype)(1.0-COEF_BIAS);
 		op_pt->env_step_d = 0;
 	}
 }
@@ -371,24 +599,17 @@ void change_releaserate(Bitu regbase, op_type* op_pt) {
 	Bits releaserate = adlibreg[ARC_SUSL_RELR+regbase]&15;
 	// releasemul should be 1.0 when releaserate==0
 	if (releaserate) {
-		fltype f = (fltype)(-7.4493*decrelconst[op_pt->toff&3]*recipsamp);
-		op_pt->releasemul = (fltype)(pow(FL2,f*pow(FL2,(fltype)(releaserate+(op_pt->toff>>2)))));
+		op_pt->releasemul = decrel_table[releaserate+(op_pt->toff>>2)][op_pt->toff&3];
 		Bits steps = (releaserate*4 + op_pt->toff) >> 2;
 		op_pt->env_step_r = (1<<(steps<=12?12-steps:0))-1;
 	} else {
-		op_pt->releasemul = 1.0;
+		op_pt->releasemul = (fltype)(1.0-COEF_BIAS);
 		op_pt->env_step_r = 0;
 	}
 }
 
 void change_sustainlevel(Bitu regbase, op_type* op_pt) {
-	Bits sustainlevel = adlibreg[ARC_SUSL_RELR+regbase]>>4;
-	// sustainlevel should be 0.0 when sustainlevel==15 (max)
-	if (sustainlevel<15) {
-		op_pt->sustain_level = (fltype)(pow(FL2,(fltype)sustainlevel * (-FL05)));
-	} else {
-		op_pt->sustain_level = 0.0;
-	}
+	op_pt->sustain_level = sustain_table[adlibreg[ARC_SUSL_RELR+regbase]>>4];
 }
 
 void change_waveform(Bitu regbase, op_type* op_pt) {
@@ -419,7 +640,7 @@ void change_vibrato(Bitu regbase, op_type* op_pt) {
 // change amount of self-feedback
 void change_feedback(Bitu chanbase, op_type* op_pt) {
 	Bits feedback = adlibreg[ARC_FEEDBACK+chanbase]&14;
-	if (feedback) op_pt->mfbi = (Bit32s)(pow(FL2,(fltype)((feedback>>1)+8)));
+	if (feedback) op_pt->mfbi = 1<<((feedback>>1)+8);
 	else op_pt->mfbi = 0;
 }
 
@@ -439,11 +660,14 @@ void change_frequency(Bitu chanbase, Bitu regbase, op_type* op_pt) {
 	if (!(adlibreg[ARC_TVS_KSR_MUL+regbase]&0x10)) op_pt->toff >>= 2;
 
 	// 20+a0+b0:
+#ifdef OPL_SINGLE_PRECISION
+	op_pt->tinc = (Bit32u)(((frn<<oct)*frqmul[adlibreg[ARC_TVS_KSR_MUL+regbase]&15])>>32);
+#else
 	op_pt->tinc = (Bit32u)((((fltype)(frn<<oct))*frqmul[adlibreg[ARC_TVS_KSR_MUL+regbase]&15]));
+#endif
 	// 40+a0+b0:
-	fltype vol_in = (fltype)((fltype)(adlibreg[ARC_KSL_OUTLEV+regbase]&63) +
-							kslmul[adlibreg[ARC_KSL_OUTLEV+regbase]>>6]*kslev[oct][frn>>6]);
-	op_pt->vol = (fltype)(pow(FL2,(fltype)(vol_in * -0.125 - 14)));
+	Bit8u ksl_outlev = adlibreg[ARC_KSL_OUTLEV+regbase];
+	op_pt->vol = volume_table[(ksl_outlev&63)*4 + kslmul4[ksl_outlev>>6]*kslev[oct][frn>>6]];
 
 	// operator frequency changed, care about features that depend on it
 	change_attackrate(regbase,op_pt);
@@ -480,7 +704,7 @@ void adlib_init(Bit32u samplerate) {
 
 	int_samplerate = samplerate;
 
-	generator_add = (Bit32u)(INTFREQU*FIXEDPT/int_samplerate);
+	generator_add = (Bit32u)((14318180.0/288.0)*FIXEDPT/int_samplerate);
 
 
 	memset((void *)adlibreg,0,sizeof(adlibreg));
@@ -516,9 +740,19 @@ void adlib_init(Bit32u samplerate) {
 #endif
 	}
 
-	recipsamp = 1.0 / (fltype)int_samplerate;
+	// Songs reset the chip when they start; keep tables that are still right.
+	static Bits tables_samplerate = 0;
+	bool tables_valid = tables_samplerate == int_samplerate;
+	tables_samplerate = int_samplerate;
+
+	recipsamp = (fltype)(1.0 / int_samplerate);
+	if (!tables_valid) init_tables();
 	for (i=15;i>=0;i--) {
+#ifdef OPL_SINGLE_PRECISION
+		frqmul[i] = (uint64_t)(frqmul_tab[i]*(14318180.0/288.0)/WAVEPREC*FIXEDPT/int_samplerate*4294967296.0);
+#else
 		frqmul[i] = (fltype)(frqmul_tab[i]*INTFREQU/(fltype)WAVEPREC*(fltype)FIXEDPT*recipsamp);
+#endif
 	}
 
 	status = 0;
@@ -545,7 +779,7 @@ void adlib_init(Bit32u samplerate) {
 	for (i=14; i<41; i++)	trem_table_int[i] = -i+14;		// downwards (26 to 0 -> 0 to -1/6)
 	for (i=41; i<53; i++)	trem_table_int[i] = i-40-26;	// upwards (1 to 12 -> -1/6 to -0.5/6)
 
-	for (i=0; i<TREMTAB_SIZE; i++) {
+	for (i=0; i<TREMTAB_SIZE && !tables_valid; i++) {
 		// 0.0 .. -26/26*4.8/6 == [0.0 .. -0.8], 4/53 steps == [1 .. 0.57]
 		fltype trem_val1=(fltype)(((fltype)trem_table_int[i])*4.8/26.0/6.0);				// 4.8db
 		fltype trem_val2=(fltype)((fltype)((Bit32s)(trem_table_int[i]/4))*1.2/6.0/6.0);		// 1.2db (larger stepping)
@@ -599,7 +833,7 @@ void adlib_init(Bit32u samplerate) {
 
 
 void adlib_write(Bitu idx, Bit8u val) {
-	Bit32u second_set = idx&0x100;
+	Bit32u second_set = idx&ARC_SECONDSET_MASK;
 	adlibreg[idx] = val;
 
 	switch (idx&0xf0) {
@@ -935,6 +1169,103 @@ OPL_INLINE static void clipit16(Bit32s ival, Bit16s* outval) {
 
 
 
+// Block buffers.  Static because the audio thread may have a small stack.
+static Bit32s op_out1[BLOCKBUF_SIZE];
+static Bit32s op_out2[BLOCKBUF_SIZE];
+
+typedef enum {
+	MOD_NONE,		// not modulated
+	MOD_FEEDBACK,	// modulated by its own output
+	MOD_INPUT		// modulated by another operator
+} mod_type;
+
+// Does operator_advance, opfuncs[op_state], and operator_output for each sample.
+// Always inlined so that every combination of the constant parameters gets its
+// own loop.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+OPL_INLINE static void render_operator_loop(op_type* op_pt, Bits numsamples,
+		const mod_type mod, const bool lfo,
+		const Bit32s* restrict modulator, const Bit32s* restrict vibval, const Bit32s* restrict tremval,
+		Bit32s* restrict out) {
+	const Bit16s* wform = op_pt->cur_wform;
+	const Bit32u wmask = op_pt->cur_wmask;
+	const Bit32u tinc = op_pt->tinc;
+	const Bit32s mfbi = op_pt->mfbi;
+	Bit32u tcount = op_pt->tcount;
+	Bit32u wfpos = op_pt->wfpos;
+	Bit32s cval = op_pt->cval;
+	Bit32s lastcval = op_pt->lastcval;
+
+	for (Bits i=0; i<numsamples; i++) {
+		wfpos = tcount;
+		tcount += tinc;
+		if (lfo) tcount += (Bit32s)tinc*vibval[i]/FIXEDPT;
+		op_pt->generator_pos += generator_add;
+
+		switch (op_pt->op_state) {
+		case OF_TYPE_ATT:			operator_attack(op_pt); break;
+		case OF_TYPE_DEC:			operator_decay(op_pt); break;
+		case OF_TYPE_REL:
+		case OF_TYPE_SUS_NOKEEP:	operator_release(op_pt); break;
+		case OF_TYPE_SUS:			operator_sustain(op_pt); break;
+		default:					break;
+		}
+
+		if (op_pt->op_state != OF_TYPE_OFF) {
+			Bit32u pos = wfpos;
+			if (mod == MOD_FEEDBACK) pos += (lastcval+cval)*mfbi/2;
+			else if (mod == MOD_INPUT) pos += (Bit32u)modulator[i]*FIXEDPT;
+
+			lastcval = cval;
+			fltype value = op_pt->step_amp*op_pt->vol*wform[(pos/FIXEDPT)&wmask];
+			if (lfo) cval = (Bit32s)(value*tremval[i]/(fltype)16.0);
+			else cval = (Bit32s)(value*(fltype)(FIXEDPT/16));
+		}
+		out[i] = cval;
+	}
+
+	op_pt->tcount = tcount;
+	op_pt->wfpos = wfpos;
+	op_pt->cval = cval;
+	op_pt->lastcval = lastcval;
+}
+
+static void render_operator(op_type* op_pt, Bits numsamples, mod_type mod, const Bit32s* modulator,
+		const Bit32s* vib_lut, const Bit32s* trem_lut, Bit32s* out) {
+	if (op_pt->op_state == OF_TYPE_OFF) {
+		// The operator can't be turned on during a block, so only time passes.
+		op_pt->wfpos = op_pt->tcount + op_pt->tinc*(Bit32u)(numsamples-1);
+		op_pt->tcount += op_pt->tinc*(Bit32u)numsamples;
+		op_pt->generator_pos += generator_add*(Bit32u)numsamples;
+		for (Bits i=0; i<numsamples; i++) out[i] = op_pt->cval;
+		return;
+	}
+
+	if (op_pt->vibrato || op_pt->tremolo) {
+		const Bit32s* vibval = vibval_const;
+		if (op_pt->vibrato) {
+			for (Bits i=0; i<numsamples; i++)
+				vibval_var1[i] = (Bit32s)((vib_lut[i]*op_pt->freq_high/8)*FIXEDPT*VIBFAC);
+			vibval = vibval_var1;
+		}
+		const Bit32s* tremval = op_pt->tremolo ? trem_lut : tremval_const;
+
+		switch (mod) {
+		case MOD_NONE:		render_operator_loop(op_pt, numsamples, MOD_NONE, true, NULL, vibval, tremval, out); break;
+		case MOD_FEEDBACK:	render_operator_loop(op_pt, numsamples, MOD_FEEDBACK, true, NULL, vibval, tremval, out); break;
+		case MOD_INPUT:		render_operator_loop(op_pt, numsamples, MOD_INPUT, true, modulator, vibval, tremval, out); break;
+		}
+	} else {
+		switch (mod) {
+		case MOD_NONE:		render_operator_loop(op_pt, numsamples, MOD_NONE, false, NULL, NULL, NULL, out); break;
+		case MOD_FEEDBACK:	render_operator_loop(op_pt, numsamples, MOD_FEEDBACK, false, NULL, NULL, NULL, out); break;
+		case MOD_INPUT:		render_operator_loop(op_pt, numsamples, MOD_INPUT, false, modulator, NULL, NULL, out); break;
+		}
+	}
+}
+
 // be careful with this
 // uses cptr and chanval, outputs into outbufl(/outbufr)
 // for opl3 check if opl3-mode is enabled (which uses stereo panning)
@@ -956,15 +1287,15 @@ void adlib_getsample(Bit16s* sndptr, Bits numsamples) {
 	Bits i, endsamples;
 	op_type* cptr;
 
-	Bit32s outbufl[BLOCKBUF_SIZE];
+	static Bit32s outbufl[BLOCKBUF_SIZE];
 #if defined(OPLTYPE_IS_OPL3)
 	// second output buffer (right channel for opl3 stereo)
 	Bit32s outbufr[BLOCKBUF_SIZE];
 #endif
 
 	// vibrato/tremolo lookup tables (global, to possibly be used by all operators)
-	Bit32s vib_lut[BLOCKBUF_SIZE];
-	Bit32s trem_lut[BLOCKBUF_SIZE];
+	static Bit32s vib_lut[BLOCKBUF_SIZE];
+	static Bit32s trem_lut[BLOCKBUF_SIZE];
 
 	Bits samples_to_process = numsamples;
 
@@ -977,6 +1308,9 @@ void adlib_getsample(Bit16s* sndptr, Bits numsamples) {
 		// clear second output buffer (opl3 stereo)
 		if (adlibreg[0x105]&1) memset((void*)&outbufr,0,endsamples*sizeof(Bit32s));
 #endif
+
+		// tremolo value table pointers
+		Bit32s *tremval1, *tremval2, *tremval3, *tremval4;
 
 		// calculate vibrato/tremolo lookup tables
 		Bit32s vib_tshift = ((adlibreg[ARC_PERC_MODE]&0x40)==0) ? 1 : 0;	// 14cents/7cents switching
@@ -1269,34 +1603,12 @@ void adlib_getsample(Bit16s* sndptr, Bits numsamples) {
 #endif
 				// 2op additive synthesis
 				if ((cptr[9].op_state == OF_TYPE_OFF) && (cptr[0].op_state == OF_TYPE_OFF)) continue;
-				if ((cptr[0].vibrato) && (cptr[0].op_state != OF_TYPE_OFF)) {
-					vibval1 = vibval_var1;
-					for (i=0;i<endsamples;i++)
-						vibval1[i] = (Bit32s)((vib_lut[i]*cptr[0].freq_high/8)*FIXEDPT*VIBFAC);
-				} else vibval1 = vibval_const;
-				if ((cptr[9].vibrato) && (cptr[9].op_state != OF_TYPE_OFF)) {
-					vibval2 = vibval_var2;
-					for (i=0;i<endsamples;i++)
-						vibval2[i] = (Bit32s)((vib_lut[i]*cptr[9].freq_high/8)*FIXEDPT*VIBFAC);
-				} else vibval2 = vibval_const;
-				if (cptr[0].tremolo) tremval1 = trem_lut;	// tremolo enabled, use table
-				else tremval1 = tremval_const;
-				if (cptr[9].tremolo) tremval2 = trem_lut;	// tremolo enabled, use table
-				else tremval2 = tremval_const;
 
-				// calculate channel output
+				render_operator(&cptr[0], endsamples, MOD_FEEDBACK, NULL, vib_lut, trem_lut, op_out1);	// carrier1
+				render_operator(&cptr[9], endsamples, MOD_NONE, NULL, vib_lut, trem_lut, op_out2);		// carrier2
+
 				for (i=0;i<endsamples;i++) {
-					// carrier1
-					operator_advance(&cptr[0],vibval1[i]);
-					opfuncs[cptr[0].op_state](&cptr[0]);
-					operator_output(&cptr[0],(cptr[0].lastcval+cptr[0].cval)*cptr[0].mfbi/2,tremval1[i]);
-
-					// carrier2
-					operator_advance(&cptr[9],vibval2[i]);
-					opfuncs[cptr[9].op_state](&cptr[9]);
-					operator_output(&cptr[9],0,tremval2[i]);
-
-					Bit32s chanval = cptr[9].cval + cptr[0].cval;
+					Bit32s chanval = op_out2[i] + op_out1[i];
 					CHANVAL_OUT
 				}
 			} else {
@@ -1407,34 +1719,12 @@ void adlib_getsample(Bit16s* sndptr, Bits numsamples) {
 #endif
 				// 2op frequency modulation
 				if ((cptr[9].op_state == OF_TYPE_OFF) && (cptr[0].op_state == OF_TYPE_OFF)) continue;
-				if ((cptr[0].vibrato) && (cptr[0].op_state != OF_TYPE_OFF)) {
-					vibval1 = vibval_var1;
-					for (i=0;i<endsamples;i++)
-						vibval1[i] = (Bit32s)((vib_lut[i]*cptr[0].freq_high/8)*FIXEDPT*VIBFAC);
-				} else vibval1 = vibval_const;
-				if ((cptr[9].vibrato) && (cptr[9].op_state != OF_TYPE_OFF)) {
-					vibval2 = vibval_var2;
-					for (i=0;i<endsamples;i++)
-						vibval2[i] = (Bit32s)((vib_lut[i]*cptr[9].freq_high/8)*FIXEDPT*VIBFAC);
-				} else vibval2 = vibval_const;
-				if (cptr[0].tremolo) tremval1 = trem_lut;	// tremolo enabled, use table
-				else tremval1 = tremval_const;
-				if (cptr[9].tremolo) tremval2 = trem_lut;	// tremolo enabled, use table
-				else tremval2 = tremval_const;
 
-				// calculate channel output
+				render_operator(&cptr[0], endsamples, MOD_FEEDBACK, NULL, vib_lut, trem_lut, op_out1);		// modulator
+				render_operator(&cptr[9], endsamples, MOD_INPUT, op_out1, vib_lut, trem_lut, op_out2);	// carrier
+
 				for (i=0;i<endsamples;i++) {
-					// modulator
-					operator_advance(&cptr[0],vibval1[i]);
-					opfuncs[cptr[0].op_state](&cptr[0]);
-					operator_output(&cptr[0],(cptr[0].lastcval+cptr[0].cval)*cptr[0].mfbi/2,tremval1[i]);
-
-					// carrier
-					operator_advance(&cptr[9],vibval2[i]);
-					opfuncs[cptr[9].op_state](&cptr[9]);
-					operator_output(&cptr[9],cptr[0].cval*FIXEDPT,tremval2[i]);
-
-					Bit32s chanval = cptr[9].cval;
+					Bit32s chanval = op_out2[i];
 					CHANVAL_OUT
 				}
 			}

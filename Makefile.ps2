@@ -1,18 +1,78 @@
-EE_BIN = opentyrian.elf
-SRC_DIR = src
-OBJ_DIR = obj
-SRCS = $(wildcard $(SRC_DIR)/*.c)
-EE_OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(SRCS))
-EE_CFLAGS = -std=c99 -G0 -O2 -Wall -DTARGET_PS2 -DNDEBUG -Wno-missing-field-initializers -I$(SRC_DIR) -fcommon
-EE_INCS = -I$(PS2SDK)/ports/include -I$(PS2SDK)/ports/include/SDL
-EE_LDFLAGS = -L$(PS2SDK)/ports/lib -L$(GSKIT)/lib
-EE_LIBS = -ldebug -lpatches -lsdlmain -lsdl -lgskit -ldmakit -lcdvd -lpad -laudsrv -lmc -lm -lc -lkernel
-include $(PS2SDK)/samples/Makefile.pref
-include $(PS2SDK)/samples/Makefile.eeglobal
-all: $(OBJ_DIR) $(EE_BIN)
-$(OBJ_DIR):
-	mkdir -p $(OBJ_DIR)
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
-	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
-clean:
-	rm -rf $(OBJ_DIR) $(EE_BIN)
+# PlayStation 2 build.  Needs PS2DEV (https://github.com/ps2dev/ps2dev) with
+# PS2DEV, PS2SDK and GSKIT set, and its SDL2 port.
+#
+#   make -f Makefile.ps2              opentyrian.elf
+#   make -f Makefile.ps2 iso          opentyrian.iso, with the game data in ./data
+#   make -f Makefile.ps2 PROFILE=1    print frame and audio timings
+
+ifeq ($(PS2SDK),)
+    $(error PS2SDK is not set.  Install PS2DEV and set up its environment)
+endif
+GSKIT ?= $(PS2DEV)/gsKit
+
+EE_PREFIX ?= mips64r5900el-ps2-elf-
+CC := $(EE_PREFIX)gcc
+STRIP := $(EE_PREFIX)strip
+PYTHON ?= python3
+
+TARGET := opentyrian.elf
+ISO := opentyrian.iso
+DATA ?= data
+OBJDIR := obj-ps2
+
+# The GS does the scaling.
+SRCS := $(filter-out src/video.c src/video_scale.c src/video_scale_hqNx.c, $(wildcard src/*.c)) \
+        $(wildcard src/ps2/*.c)
+OBJS := $(SRCS:src/%.c=$(OBJDIR)/%.o)
+DEPS := $(OBJS:.o=.d)
+
+VCS_IDREV ?= (git describe --tags || git rev-parse --short HEAD)
+OPENTYRIAN_VERSION := $(shell $(VCS_IDREV) 2>/dev/null)
+ifneq ($(OPENTYRIAN_VERSION), )
+    VERSION_CPPFLAGS := -DOPENTYRIAN_VERSION='"$(OPENTYRIAN_VERSION)"'
+endif
+
+# SDL_main.h renames main() to SDL_main(); src/ps2/ps2_main.c calls it.
+CPPFLAGS := -MMD -DNDEBUG -D_EE -DPS2 -D__PS2__ \
+            -Isrc -Isrc/ps2 \
+            -I$(PS2SDK)/ports/include/SDL2 -I$(PS2SDK)/ports/include \
+            -I$(GSKIT)/include -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include \
+            $(VERSION_CPPFLAGS)
+ifeq ($(PROFILE), 1)
+    CPPFLAGS += -DPS2_PROFILE
+endif
+
+CFLAGS := -std=gnu11 -G0 -O2 -fno-math-errno -ffunction-sections -fdata-sections \
+          -Wall -Wextra -Wno-missing-field-initializers -Wno-format-truncation -Wno-format
+LDFLAGS := -T$(PS2SDK)/ee/startup/linkfile -Wl,-zmax-page-size=128 -Wl,--gc-sections \
+           -L$(PS2SDK)/ee/lib -L$(PS2SDK)/ports/lib -L$(GSKIT)/lib
+LDLIBS := -lSDL2 -lps2_drivers -lgskit -ldmakit -lpatches -laudsrv -lpadx -lmtap \
+          -lmc -lfileXio -lcdvd -ldebug -lpthread -lm
+
+.PHONY : all
+all : $(TARGET)
+
+.PHONY : iso
+iso : $(ISO)
+
+$(ISO) : $(TARGET) make_ps2_iso.py $(wildcard $(DATA)/*)
+	$(PYTHON) make_ps2_iso.py $(TARGET) $(DATA) $@
+
+$(TARGET) : $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(STRIP) $@
+
+# These run for every pixel or every audio sample.
+HOT := backgrnd sprite opl loudness vga256d
+$(HOT:%=$(OBJDIR)/%.o) : CFLAGS += -O3
+
+$(OBJDIR)/%.o : src/%.c
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+.PHONY : clean
+clean :
+	rm -rf $(OBJDIR)
+	rm -f $(TARGET) $(ISO)
+
+-include $(DEPS)

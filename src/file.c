@@ -1,12 +1,6 @@
-#include "ps2_init.h"
-#ifdef TARGET_PS2
-#include <debug.h>
-#endif
-#include <stdlib.h>
-#include <string.h>
-/* 
+/*
  * OpenTyrian: A modern cross-platform port of Tyrian
- * Copyright (C) 2007-2009  The OpenTyrian Development Team
+ * Copyright (C) The OpenTyrian Development Team
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -23,202 +17,447 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
 #include "file.h"
+
 #include "opentyr.h"
 
 #include "SDL.h"
+
+#include <assert.h>
+#include <ctype.h>
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-const char *custom_data_dir = "mass0:/OPENTYRI/DATA";
-
-// finds the Tyrian data directory
-const char *data_dir( void )
-{
-	const char *dirs[] =
-	{
-		custom_data_dir,
-		"data",
-#ifdef TARGET_MACOSX
-		tyrian_game_folder(),
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
 #endif
-		"/usr/share/opentyrian/data"
-	};
-	
-	static const char *dir = NULL;
-#ifdef TARGET_PS2
-	return custom_data_dir;
+
+#ifdef PS2
+#include "ps2/ps2.h"
+
+// Every read is a remote procedure call to the I/O processor, so make few.
+#define FILE_BUFFER_SIZE (32 * 1024)
 #endif
-	
-	if (dir != NULL)
-		return dir;
-	
-	for (uint i = 0; i < COUNTOF(dirs); ++i)
-	{
-		FILE *f = dir_fopen(dirs[i], "tyrian1.lvl", "rb");
-		if (f)
-		{
-			fclose(f);
-			
-			dir = dirs[i];
-			break;
-		}
-	}
-	
-	if (dir == NULL) // data not found
-	{
-#ifdef TARGET_PS2
-		init_scr();
-		scr_printf("PS2 ERROR: Data not found!\n");
-		scr_printf("Looked in: %s\n", custom_data_dir);
-		while(1) {} // halt so you can read it
-#endif
-	}
-		dir = "";
-	
-	return dir;
-}
 
-// prepend directory and fopen
-FILE *dir_fopen( const char *dir, const char *file, const char *mode )
-{
-	char *path = malloc(strlen(dir) + 1 + strlen(file) + 1);
-	sprintf(path, "%s/%s", dir, file);
-	
-	FILE *f = fopen(path, mode);
-#ifdef TARGET_PS2
-	{
-		char buf[256];
-		sprintf(buf, "fopen: %s = %s", path, f ? "OK" : "FAIL");
-		ps2_log(buf);
-	}
-#endif
-	
-	free(path);
-	
-	return f;
-}
+const char *customDataDirPath = NULL;
 
-// warn when dir_fopen fails
-FILE *dir_fopen_warn(  const char *dir, const char *file, const char *mode )
+enum
 {
-	FILE *f = dir_fopen(dir, file, mode);
-	
-	if (f == NULL)
-		fprintf(stderr, "warning: failed to open '%s': %s\n", file, strerror(errno));
-	
-	return f;
-}
+	ERRNUM_EOF = -1,
+};
 
-// die when dir_fopen fails
-FILE *dir_fopen_die( const char *dir, const char *file, const char *mode )
-{
-	FILE *f = dir_fopen(dir, file, mode);
-	
-	if (f == NULL)
-	{
-		fprintf(stderr, "error: failed to open '%s': %s\n", file, strerror(errno));
-		fprintf(stderr, "error: One or more of the required Tyrian " TYRIAN_VERSION " data files could not be found.\n"
-		                "       Please read the README file.\n");
-		exit(1);
-	}
-	
-	return f;
-}
+static const char *dataDirPath = NULL;
+static size_t dataDirPathLen = 0;
 
-// check if file can be opened for reading
-bool dir_file_exists( const char *dir, const char *file )
+static char *userDirPath = NULL;
+static size_t userDirPathLen = 0;
+
+static bool fileExists(const char *path)
 {
-	FILE *f = dir_fopen(dir, file, "rb");
+	FILE *f = fopen(path, "rb");
 	if (f != NULL)
 		fclose(f);
-	return (f != NULL);
+	return f != NULL;
 }
 
-// returns end-of-file position
-long ftell_eof( FILE *f )
+static File fileOpen(const char *path, const char *mode)
 {
-	long pos = ftell(f);
-#ifdef TARGET_PS2
-	{
-		char buf[80];
-		sprintf(buf, "ftell_eof: initial pos=%ld", pos);
-		ps2_log(buf);
-	}
+	errno = 0;  // fopen might not set errno
+	FILE *f = fopen(path, mode);
+	const int errnum = errno;
+#ifdef PS2
+	if (f != NULL)
+		setvbuf(f, NULL, _IOFBF, FILE_BUFFER_SIZE);
+	return (File) { f, errnum, f == NULL, mode[0] == 'r' };
+#else
+	return (File) { f, errnum, f == NULL };
 #endif
-	
-	fseek(f, 0, SEEK_END);
-	long size = ftell(f);
-	
-	fseek(f, pos, SEEK_SET);
-#ifdef TARGET_PS2
-	{
-		char buf[80];
-		sprintf(buf, "ftell_eof: size=%ld", size);
-		ps2_log(buf);
-	}
-#endif
-	
-	return size;
 }
 
-#if SDL_BYTEORDER == SDL_BIG_ENDIAN
-// endian-swapping fread
-size_t efread( void *buffer, size_t size, size_t num, FILE *stream )
+bool findDataFiles(void)
 {
-	size_t f = fread(buffer, size, num, stream);
-	
-	switch (size)
+	dataDirPath = NULL;
+	dataDirPathLen = 0;
+
+	const char *filename = "tyrian1.lvl";
+
+	if (customDataDirPath != NULL)
 	{
-		case 2:
-			for (size_t i = 0; i < num; i++)
-				((Uint16 *)buffer)[i] = SDL_Swap16(((Uint16 *)buffer)[i]);
-			break;
-		case 4:
-			for (size_t i = 0; i < num; i++)
-				((Uint32 *)buffer)[i] = SDL_Swap32(((Uint32 *)buffer)[i]);
-			break;
-		case 8:
-			for (size_t i = 0; i < num; i++)
-				((Uint64 *)buffer)[i] = SDL_Swap64(((Uint64 *)buffer)[i]);
-			break;
-		default:
-			break;
+		dataDirPath = customDataDirPath;
+		dataDirPathLen = strlen(dataDirPath);
+
+		return dataFileExists(filename);
 	}
-	
-	return f;
+
+	// A "data" directory next to the executable (or inside the app bundle's
+	// Resources on macOS), so a self-contained distribution runs from any cwd.
+	static char *baseDataDirPath = NULL;
+	if (baseDataDirPath == NULL)
+	{
+#ifdef PS2
+		char *basePath = SDL_strdup(ps2_base_path);
+#else
+		char *basePath = SDL_GetBasePath();
+#endif
+		if (basePath != NULL)
+		{
+			size_t baseDataDirPathSize = strlen(basePath) + strlen("data") + 1;
+			baseDataDirPath = malloc(baseDataDirPathSize);
+			snprintf(baseDataDirPath, baseDataDirPathSize, "%sdata", basePath);
+			SDL_free(basePath);
+		}
+	}
+
+	const char *dataDirPaths[] =
+	{
+		baseDataDirPath,
+#ifdef TYRIAN_DIR
+		TYRIAN_DIR,
+#endif
+	};
+
+	for (size_t i = 0; i < COUNTOF(dataDirPaths); ++i)
+	{
+		if (dataDirPaths[i] == NULL)
+			continue;
+
+		dataDirPath = dataDirPaths[i];
+		dataDirPathLen = strlen(dataDirPath);
+
+		if (dataFileExists(filename))
+			return true;
+	}
+
+	dataDirPath = "";
+	dataDirPathLen = 0;
+
+	return fileExists(filename);
 }
 
-// endian-swapping fwrite
-size_t efwrite( void *buffer, size_t size, size_t num, FILE *stream )
+bool dataFileExists(const char *filename)
 {
-	void *swap_buffer;
-	
-	switch (size)
-	{
-		case 2:
-			swap_buffer = malloc(size * num);
-			for (size_t i = 0; i < num; i++)
-				((Uint16 *)swap_buffer)[i] = SDL_SwapLE16(((Uint16 *)buffer)[i]);
-			break;
-		case 4:
-			swap_buffer = malloc(size * num);
-			for (size_t i = 0; i < num; i++)
-				((Uint32 *)swap_buffer)[i] = SDL_SwapLE32(((Uint32 *)buffer)[i]);
-			break;
-		case 8:
-			swap_buffer = malloc(size * num);
-			for (size_t i = 0; i < num; i++)
-				((Uint64 *)swap_buffer)[i] = SDL_SwapLE64(((Uint64 *)buffer)[i]);
-			break;
-		default:
-			swap_buffer = buffer;
-			break;
-	}
-	
-	size_t f = fwrite(swap_buffer, size, num, stream);
-	
-	if (swap_buffer != buffer)
-		free(swap_buffer);
-	
-	return f;
+	File file = dataFileOpen(filename, "rb");
+
+	bool result = !file.error;
+
+	fileClose(&file);
+
+	return result;
 }
+
+bool userFileExists(const char *filename)
+{
+	File file = userFileOpen(filename, "rb");
+
+	bool result = !file.error;
+
+	fileClose(&file);
+
+	return result;
+}
+
+File dataFileOpen(const char *filename, const char *mode)
+{
+	if (dataDirPath == NULL)
+		findDataFiles();
+
+#ifndef NDEBUG
+	for (size_t i = 0; filename[i] != '\0'; ++i)
+		assert(!isupper(filename[i]));
 #endif
+
+	if (dataDirPathLen == 0)
+		return fileOpen(filename, mode);
+
+	size_t pathSize = dataDirPathLen + 1 + strlen(filename) + 1;
+	char *path = malloc(pathSize);
+	snprintf(path, pathSize, "%s/%s", dataDirPath, filename);
+
+	File file = fileOpen(path, mode);
+
+	free(path);
+
+	return file;
+}
+
+static void determineUserDirPath(void)
+{
+	if (userDirPathLen != 0)
+	{
+		free(userDirPath);
+		userDirPathLen = 0;
+	}
+
+#ifdef PS2
+	userDirPathLen = strlen(ps2_user_path);
+	userDirPath = ps2_user_path;
+	return;
+#endif
+
+	char *basePath = SDL_GetBasePath();
+	if (basePath != NULL)
+	{
+		// If a certain file exists in the base path, store user files there.
+		const char *const filename = "opentyrian.cfg";
+
+		size_t filePathSize = strlen(basePath) + strlen(filename) + 1;
+		char *filePath = malloc(filePathSize);
+		snprintf(filePath, filePathSize, "%s%s", basePath, filename);
+
+		bool portable = fileExists(filePath);
+		
+		free(filePath);
+
+		if (portable)
+		{
+			userDirPathLen = strlen(basePath) - 1;  // Trim trailing slash.
+			size_t userDirPathSize = userDirPathLen + 1;
+			userDirPath = malloc(userDirPathSize);
+			snprintf(userDirPath, userDirPathSize, "%s", basePath);
+		}
+
+		SDL_free(basePath);
+
+		if (portable)
+			return;
+	}
+
+#ifdef TARGET_WIN32
+	const char *appData = getenv("APPDATA");
+	if (appData != NULL)
+	{
+		userDirPathLen = strlen(appData) + strlen("/OpenTyrian");
+		size_t userDirPathSize = userDirPathLen + 1;
+		userDirPath = malloc(userDirPathSize);
+		snprintf(userDirPath, userDirPathSize, "%s/OpenTyrian", appData);
+		return;
+	}
+#else
+	const char *xdgConfigHome = getenv("XDG_CONFIG_HOME");
+	if (xdgConfigHome != NULL)
+	{
+		userDirPathLen = strlen(xdgConfigHome) + strlen("/opentyrian");
+		size_t userDirPathSize = userDirPathLen + 1;
+		userDirPath = malloc(userDirPathSize);
+		snprintf(userDirPath, userDirPathSize, "%s/opentyrian", xdgConfigHome);
+		return;
+	}
+
+	const char *home = getenv("HOME");
+	if (home != NULL)
+	{
+		userDirPathLen = strlen(home) + strlen("/.config/opentyrian");
+		size_t userDirPathSize = userDirPathLen + 1;
+		userDirPath = malloc(userDirPathSize);
+		snprintf(userDirPath, userDirPathSize, "%s/.config/opentyrian", home);
+		return;
+	}
+#endif
+
+	userDirPath = "";
+	userDirPathLen = 0;
+}
+
+File userFileOpen(const char *filename, const char *mode)
+{
+	if (userDirPath == NULL)
+		determineUserDirPath();
+
+	if (userDirPathLen == 0)
+		return fileOpen(filename, mode);
+
+#ifdef _WIN32
+	(void)_mkdir(userDirPath);
+#elif defined(PS2)
+	if (mode[0] != 'r')  // slow on memory cards
+		(void)mkdir(userDirPath, 0777);
+#else
+	(void)mkdir(userDirPath, 0700);
+#endif
+
+	size_t pathSize = userDirPathLen + 1 + strlen(filename) + 1;
+	char *path = malloc(pathSize);
+	snprintf(path, pathSize, "%s/%s", userDirPath, filename);
+
+	File file = fileOpen(path, mode);
+
+	free(path);
+
+	return file;
+}
+
+void fileSetPosition(File *file, long position)
+{
+	if (file->error)
+		return;
+
+#ifdef PS2
+	// Seeking discards the buffer, which is slow to refill from a disc.  Many
+	// seeks are to the current position or a little past it.
+	if (file->reading)
+	{
+		long skip = position - ftell(file->f);
+		if (skip >= 0 && skip < FILE_BUFFER_SIZE)
+		{
+			char skipped[256];
+			while (skip > 0)
+			{
+				const size_t count = fread(skipped, 1, MIN((size_t)skip, sizeof skipped), file->f);
+				if (count == 0)
+					break;
+				skip -= count;
+			}
+			if (skip == 0)
+				return;
+		}
+	}
+#endif
+
+	errno = 0;  // fseek might not set errno
+	if (fseek(file->f, position, SEEK_SET) == 0)
+		return;
+
+	file->errnum = errno;
+	file->error = true;
+}
+
+long fileGetPosition(File *file)
+{
+	if (file->error)
+		return 0;
+
+	errno = 0;  // ftell might not set errno
+	long position = ftell(file->f);
+	if (position >= 0)
+		return position;
+
+	file->errnum = errno;
+	file->error = true;
+
+	return 0;
+}
+
+long fileGetLength(File *file)
+{
+	if (file->error)
+		return 0;
+
+	errno = 0;  // fseek/ftell might not set errno
+	long position = ftell(file->f);
+	if (position >= 0 &&
+	    fseek(file->f, 0, SEEK_END) == 0)
+	{
+		long length = ftell(file->f);
+		if (length >= 0 &&
+		    fseek(file->f, position, SEEK_SET) == 0)
+		{
+			return length;
+		}
+	}
+
+	file->errnum = errno;
+	file->error = true;
+
+	return 0;
+}
+
+size_t fileReadAtMost(File *file, void *data, size_t size)
+{
+	if (file->error)
+		return 0;
+
+	errno = 0;  // fread might not set errno
+	size_t read = fread(data, 1, size, file->f);
+	if (read == size)
+		return read;
+
+	file->errnum = errno;
+	file->error = ferror(file->f) != 0;
+	assert(file->error || feof(file->f) != 0);
+
+	return read;
+}
+
+void fileReadExactly(File *file, void *data, size_t size)
+{
+	if (file->error)
+	{
+		memset(data, 0, size);
+		return;
+	}
+
+	errno = 0;  // fread might not set errno
+	size_t read = fread(data, 1, size, file->f);
+	if (read == size)
+		return;
+
+	file->errnum = errno;
+	file->error = true;
+
+	if (file->errnum == 0)
+		file->errnum = ERRNUM_EOF;
+
+	memset((uint8_t *)data + read, 0, size - read);
+}
+
+void fileWrite(File *file, const void *data, size_t size)
+{
+	if (file->error)
+		return;
+
+	errno = 0;  // fwrite might not set errno
+	size_t written = fwrite(data, 1, size, file->f);
+	if (written == size)
+		return;
+
+	file->errnum = errno;
+	file->error = true;
+
+	assert(written < size);
+}
+
+void fileFlush(File *file)
+{
+	if (file->error)
+		return;
+
+	errno = 0;  // fflush might not set errno
+	if (fflush(file->f) == 0)
+		return;
+
+	file->errnum = errno;
+	file->error = true;
+}
+
+void fileClose(File *file)
+{
+	if (file->f == NULL)
+		return;
+
+	errno = 0;  // fclose might not set errno
+	int result = fclose(file->f);
+	file->f = NULL;
+	if (result == 0)
+		return;
+
+	file->errnum = errno;
+	file->error = true;
+}
+
+const char *fileGetError(File *file)
+{
+	switch (file->errnum)
+	{
+	case ERRNUM_EOF:
+		return "Unexpected end of file";
+	case 0:
+		if (file->error)
+			return "Unknown error";
+		// fall through
+	default:
+		return strerror(file->errnum);
+	}
+}

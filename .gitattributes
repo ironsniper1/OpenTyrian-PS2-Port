@@ -1,0 +1,4 @@
+# These have to keep Unix line endings to work, also when cloned on Windows.
+*.sh          text eol=lf
+*.py          text eol=lf
+Makefile*     text eol=lf

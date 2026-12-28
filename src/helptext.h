@@ -1,6 +1,6 @@
 /*
  * OpenTyrian: A modern cross-platform port of Tyrian
- * Copyright (C) 2007-2009  The OpenTyrian Development Team
+ * Copyright (C) The OpenTyrian Development Team
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -20,6 +20,9 @@
 #define HELPTEXT_H
 
 #include "opentyr.h"
+#include "file.h"
+
+#include "SDL.h"
 
 #define MENU_MAX 14
 
@@ -27,23 +30,6 @@
 
 extern const JE_byte menuHelp[MENU_MAX][11];   /* [1..14, 1..11] */
 
-extern JE_byte verticalHeight;
-extern JE_byte helpBoxColor, helpBoxBrightness, helpBoxShadeType;
-
-#ifdef TYRIAN2000
-#define HELPTEXT_MISCTEXT_COUNT 72
-#define HELPTEXT_MISCTEXTB_COUNT 8
-#define HELPTEXT_MISCTEXTB_SIZE 12
-#define HELPTEXT_MENUTEXT_SIZE 29
-#define HELPTEXT_MAINMENUHELP_COUNT 37
-#define HELPTEXT_NETWORKTEXT_COUNT 5
-#define HELPTEXT_NETWORKTEXT_SIZE 33
-#define HELPTEXT_SUPERSHIPS_COUNT 13
-#define HELPTEXT_SPECIALNAME_COUNT 11
-#define HELPTEXT_SHIPINFO_COUNT 20
-#define HELPTEXT_MENUINT3_COUNT 9
-#define HELPTEXT_MENUINT12_COUNT 7
-#else
 #define HELPTEXT_MISCTEXT_COUNT 68
 #define HELPTEXT_MISCTEXTB_COUNT 5
 #define HELPTEXT_MISCTEXTB_SIZE 11
@@ -54,7 +40,6 @@ extern JE_byte helpBoxColor, helpBoxBrightness, helpBoxShadeType;
 #define HELPTEXT_SUPERSHIPS_COUNT 11
 #define HELPTEXT_SPECIALNAME_COUNT 9
 #define HELPTEXT_SHIPINFO_COUNT 13
-#endif
 
 extern char helpTxt[39][231];
 extern char pName[21][16];
@@ -80,12 +65,10 @@ extern char destructModeName[DESTRUCT_MODES][13];
 extern char shipInfo[HELPTEXT_SHIPINFO_COUNT][2][256];
 extern char menuInt[MENU_MAX+1][11][18];
 
-void read_encrypted_pascal_string( char *s, int size, FILE *f );
-void skip_pascal_string( FILE *f );
+void readEncryptedString(File *file, char *dst, size_t size);
 
-void JE_helpBox( SDL_Surface *screen, int x, int y, const char *message, unsigned int boxwidth );
-void JE_HBox( SDL_Surface *screen, int x, int y, unsigned int  messagenum, unsigned int boxwidth );
-void JE_loadHelpText( void );
+void JE_helpBox(SDL_Surface *screen, int x, int y, const char *message, JE_byte boxWidth, JE_byte verticalHeight, JE_byte color, JE_byte brightness, JE_byte shadeType);
+void JE_HBox(SDL_Surface *screen, int x, int y, JE_byte messageNum, JE_byte boxWidth, JE_byte verticalHeight, JE_byte color, JE_byte brightness);
+void JE_loadHelpText(void);
 
 #endif /* HELPTEXT_H */
-
